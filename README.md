@@ -15,7 +15,7 @@ scripts\vendor.ps1
 vendor\python\python.exe -m neuralcomic
 ```
 
-`scripts\vendor.ps1` installs the developer Python into `vendor\python` and the packages in `requirements.txt`. The first launch downloads the story, page, and narration tools. That is a few gigabytes, and it shows on a Preparing screen. Open the model menu and choose a story model. The game asks before it downloads a file.
+`scripts\vendor.ps1` installs the developer Python into `vendor\python` and the packages in `requirements.txt`. The first launch downloads the story, page, and narration tools. That is a few gigabytes, and it shows on a Preparing screen. A download is checked against the checksum published with that file. Open the model menu and choose a story model. The game asks before it downloads a file. Adding a model in `models.json` does not require a checksum.
 
 `vendor\python\python.exe -m neuralcomic --server` serves the same page without opening the window.
 

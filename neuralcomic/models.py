@@ -108,6 +108,66 @@ def remember_remote_size(item: ModelFile, size: int) -> None:
         path.write_text(json.dumps(_sizes), encoding="utf-8")
 
 
+_HASH_LOCK = threading.Lock()
+_hashes_loaded = False
+_hashes: dict[str, str] = {}
+
+
+def _hash_file(root: Path | None = None) -> Path:
+    base = root or config_root()
+    return base / "vendor" / "models" / "hf-cache" / "hashes.json"
+
+
+def _load_hashes() -> None:
+    global _hashes_loaded
+    if _hashes_loaded:
+        return
+    path = _hash_file()
+    found: dict[str, str] = {}
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if isinstance(data, dict):
+            for key, value in data.items():
+                digest = _normalize_sha256(str(value))
+                if digest:
+                    found[str(key)] = digest
+    _hashes.clear()
+    _hashes.update(found)
+    _hashes_loaded = True
+
+
+def cached_remote_hash(item: ModelFile) -> str:
+    if not item.repo or not item.filename:
+        return ""
+    with _HASH_LOCK:
+        _load_hashes()
+        return _hashes.get(_size_key(item), "")
+
+
+def remember_remote_hash(item: ModelFile, digest: str) -> None:
+    digest = _normalize_sha256(digest)
+    if not digest or not item.repo or not item.filename:
+        return
+    with _HASH_LOCK:
+        _load_hashes()
+        if _hashes.get(_size_key(item)) == digest:
+            return
+        _hashes[_size_key(item)] = digest
+        path = _hash_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(_hashes), encoding="utf-8")
+
+
+def _normalize_sha256(value: str) -> str:
+    text = (value or "").strip().lower()
+    if text.startswith("sha256:"):
+        text = text.split(":", 1)[1].strip()
+    return text if re.fullmatch(r"[0-9a-f]{64}", text) else ""
+
+
 _WEIGHT_SUFFIXES = {".gguf", ".safetensors", ".onnx"}
 
 
@@ -132,8 +192,13 @@ def remote_sizes_known(models: list[CatalogModel]) -> bool:
     return True
 
 
-def _tree_sizes(repo: str, revision: str) -> dict[str, int]:
-    """Every file size in one repo revision, from the Hugging Face file list."""
+def _tree_sizes(repo: str, revision: str) -> dict[str, tuple[int, str]]:
+    """File size and content sha256 for one repo revision.
+
+    The sha256 is the LFS oid. Hugging Face's ETag is a different hash, so a
+    download is checked against the oid and not against that header. A small
+    file with no LFS oid has a size and an empty hash.
+    """
     url = (
         "https://huggingface.co/api/models/"
         f"{quote(repo, safe='/')}/tree/{quote(revision or 'main', safe='')}?recursive=1"
@@ -143,14 +208,16 @@ def _tree_sizes(repo: str, revision: str) -> dict[str, int]:
     body = response.json()
     if not isinstance(body, list):
         return {}
-    found: dict[str, int] = {}
+    found: dict[str, tuple[int, str]] = {}
     for item in body:
         if not isinstance(item, dict) or item.get("type") != "file":
             continue
         path = str(item.get("path") or "")
         size = _as_int(item.get("size"))
+        lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else {}
+        digest = _normalize_sha256(str(lfs.get("oid") or ""))
         if path and size > 0:
-            found[path] = size
+            found[path] = (size, digest)
     return found
 
 
@@ -193,7 +260,9 @@ def prefetch_remote_sizes(models: list[CatalogModel]) -> bool:
         except (httpx.HTTPError, ValueError, OSError, TypeError):
             sizes = {}
         for item in items:
-            remember_remote_size(item, sizes.get(item.filename, 0))
+            size, digest = sizes.get(item.filename, (0, ""))
+            remember_remote_size(item, size)
+            remember_remote_hash(item, digest)
         for item in items:
             if cached_remote_size(item) > 0:
                 continue
@@ -1744,8 +1813,7 @@ class ModelLibrary:
                         message=message,
                     )
 
-                download_file(url, item.path, on_progress=on_progress)
-                self._check_hash(item.path, item.sha256)
+                download_file(url, item.path, on_progress=on_progress, sha256=item.sha256)
                 if not item.ready():
                     raise RuntimeError(f"{item.path.name} is not a usable model file")
                 completed += item.path.stat().st_size
@@ -1782,8 +1850,7 @@ class ModelLibrary:
                 overall_total = max(planned, done + total) if total else max(planned, overall)
                 on_progress(overall, overall_total)
 
-            download_file(url, item.path, on_progress=report, should_stop=should_stop)
-            self._check_hash(item.path, item.sha256)
+            download_file(url, item.path, on_progress=report, should_stop=should_stop, sha256=item.sha256)
             if not item.ready():
                 raise RuntimeError(f"{item.path.name} is not a usable model file")
             completed += item.path.stat().st_size
@@ -1826,8 +1893,7 @@ class ModelLibrary:
                         message=message,
                     )
 
-                download_file(url, item.path, on_progress=on_progress)
-                self._check_hash(item.path, item.sha256)
+                download_file(url, item.path, on_progress=on_progress, sha256=item.sha256)
                 if not item.ready():
                     raise RuntimeError(f"{item.path.name} is not a usable model file")
                 completed += item.path.stat().st_size
@@ -1842,17 +1908,6 @@ class ModelLibrary:
                     self._state["downloading"] = False
                     if not self._state["error"]:
                         self._state["message"] = ""
-
-    def _check_hash(self, dest: Path, expected: str) -> None:
-        expected = expected.strip().lower()
-        if not expected:
-            return
-        self._set(message=f"Checking {dest.name}")
-        actual = _sha256(dest)
-        if actual != expected:
-            dest.unlink(missing_ok=True)
-            raise RuntimeError(f"checksum mismatch for {dest.name}")
-
 
 def join_names(names: list[str]) -> str:
     if len(names) <= 1:
@@ -1871,6 +1926,97 @@ def planned_download_bytes(entries: list[CatalogModel]) -> int:
     return total
 
 
+_HF_RESOLVE = re.compile(
+    r"^https://huggingface\.co/(?P<repo>[^/]+/[^/]+)/resolve/(?P<revision>[^/]+)/(?P<filename>.+)$"
+)
+_GH_RELEASE = re.compile(
+    r"^https://github\.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/releases/download/(?P<tag>[^/]+)/(?P<name>[^/?#]+)$"
+)
+_GH_LOCK = threading.Lock()
+_gh_digests: dict[tuple[str, str, str], dict[str, str] | None] = {}
+
+
+def _published_sha256(url: str) -> str:
+    """Checksum published beside this URL, or empty when the host publishes none.
+
+    A player-supplied link with no published checksum still downloads. A GitHub
+    release asset uses the digest on that release. A Hugging Face file uses
+    the LFS oid from the file list the size lookup already reads.
+    """
+    text = (url or "").strip()
+    github = _GH_RELEASE.match(text)
+    if github:
+        return _github_release_sha256(github)
+    huggingface = _HF_RESOLVE.match(text.split("?", 1)[0])
+    if huggingface:
+        return _huggingface_sha256(
+            huggingface.group("repo"),
+            huggingface.group("revision"),
+            huggingface.group("filename"),
+        )
+    return ""
+
+
+def _github_release_sha256(match: re.Match[str]) -> str:
+    from urllib.parse import unquote
+
+    owner, repo, tag = match.group("owner"), match.group("repo"), unquote(match.group("tag"))
+    name = unquote(match.group("name"))
+    key = (owner, repo, tag)
+    with _GH_LOCK:
+        cached = _gh_digests.get(key)
+    if cached is None and key not in _gh_digests:
+        found: dict[str, str] | None = {}
+        api = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{quote(tag, safe='')}"
+        try:
+            response = httpx.get(
+                api,
+                follow_redirects=True,
+                timeout=20,
+                headers={"User-Agent": _USER_AGENT, "Accept": "application/vnd.github+json"},
+            )
+            response.raise_for_status()
+            body = response.json()
+            assets = body.get("assets") if isinstance(body, dict) else None
+            if isinstance(assets, list):
+                for asset in assets:
+                    if not isinstance(asset, dict):
+                        continue
+                    digest = _normalize_sha256(str(asset.get("digest") or ""))
+                    asset_name = str(asset.get("name") or "")
+                    if digest and asset_name:
+                        found[asset_name] = digest
+            else:
+                found = None
+        except (httpx.HTTPError, ValueError, OSError, TypeError):
+            found = None
+        with _GH_LOCK:
+            _gh_digests[key] = found
+        cached = found
+    if not cached:
+        return ""
+    return cached.get(name, "")
+
+
+def _huggingface_sha256(repo: str, revision: str, filename: str) -> str:
+    from urllib.parse import unquote
+
+    filename = unquote(filename)
+    item = ModelFile(Path(filename), repo, filename, revision or "main", "", 0)
+    cached = cached_remote_hash(item)
+    if cached:
+        return cached
+    try:
+        listing = _tree_sizes(repo, revision or "main")
+    except (httpx.HTTPError, ValueError, OSError, TypeError):
+        return ""
+    for path, (size, digest) in listing.items():
+        listed = ModelFile(Path(path), repo, path, revision or "main", "", 0)
+        remember_remote_size(listed, size)
+        remember_remote_hash(listed, digest)
+    return cached_remote_hash(item)
+
+
 def download_file(
     url: str,
     dest: Path,
@@ -1878,10 +2024,14 @@ def download_file(
     on_progress: Callable[[int, int], None] | None = None,
     client: httpx.Client | None = None,
     should_stop: Callable[[], bool] | None = None,
+    sha256: str = "",
 ) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = dest.with_name(dest.name + ".part")
     existing = partial.stat().st_size if partial.is_file() else 0
+    expected = _normalize_sha256(sha256)
+    if not expected and client is None:
+        expected = _published_sha256(url)
     headers = {"User-Agent": _USER_AGENT}
     token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     if token:
@@ -1891,16 +2041,39 @@ def download_file(
     owns_client = client is None
     if client is None:
         client = httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0))
+    digest = hashlib.sha256()
+
+    def feed(blob: bytes) -> None:
+        if expected:
+            digest.update(blob)
+
+    def hash_file(path: Path) -> None:
+        with path.open("rb") as handle:
+            while True:
+                block = handle.read(8 * 1024 * 1024)
+                if not block:
+                    break
+                feed(block)
+
+    def reject_hash() -> None:
+        if expected and digest.hexdigest() != expected:
+            partial.unlink(missing_ok=True)
+            raise RuntimeError(f"checksum mismatch for {dest.name}")
+
     try:
         with client.stream("GET", url, headers=headers) as response:
             if response.status_code == 416 and existing:
                 received, total = existing, existing
+                if expected:
+                    hash_file(partial)
             else:
                 response.raise_for_status()
                 received, total, mode = _resume_state(response, existing)
                 if mode == "wb" and partial.exists():
                     partial.unlink()
                     received = 0
+                if mode == "ab" and expected and partial.is_file():
+                    hash_file(partial)
                 with partial.open(mode) as handle:
                     if on_progress is not None:
                         on_progress(received, total)
@@ -1910,6 +2083,7 @@ def download_file(
                         if not chunk:
                             continue
                         handle.write(chunk)
+                        feed(chunk)
                         if should_stop and should_stop():
                             raise DownloadCancelled()
                         received += len(chunk)
@@ -1917,6 +2091,7 @@ def download_file(
                             on_progress(received, total)
             if total and received != total:
                 raise RuntimeError(f"download stopped early ({received} of {total} bytes)")
+            reject_hash()
         _reject_download(partial, dest)
         dest.unlink(missing_ok=True)
         partial.replace(dest)

@@ -5,6 +5,7 @@ import wave
 from pathlib import Path
 
 from neuralcomic.engines.music import (
+    runner_sha256,
     LOOP_BPM,
     ace_dit,
     ace_kind,
@@ -154,3 +155,10 @@ class LoopTests(unittest.TestCase):
             self.assertFalse(take_is_audible(silent))
             self.assertFalse(take_is_audible(Path(folder) / "click.wav"))
             self.assertTrue(take_is_audible(loud))
+
+    def test_the_shipped_runner_is_pinned_and_another_folder_is_not(self):
+        pinned = "https://www.serveurperso.com/temp/acestep.cpp-win64/build/Release/"
+        digest = runner_sha256(pinned, "ace-lm.exe")
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(runner_sha256(pinned + "/", "ace-lm.exe"), digest)
+        self.assertEqual(runner_sha256("https://example.com/runner/", "ace-lm.exe"), "")

@@ -393,6 +393,7 @@ class SelectionTests(unittest.TestCase):
             cpu_only=False,
             builtin=False,
             engine="acestep",
+            splits=True,
             absent_reason=lambda: "Not on this PC.",
         )
         with patch.object(runtime_models, "_by_id", return_value={"ace-step": option}), patch.object(

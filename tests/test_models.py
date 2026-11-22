@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import threading
@@ -352,7 +353,7 @@ class ModelConfigTests(unittest.TestCase):
             story.write_bytes(b"GGUF-local")
             seen = []
 
-            def fake_download(url, dest, on_progress=None, client=None):
+            def fake_download(url, dest, on_progress=None, client=None, sha256=""):
                 seen.append(url)
                 dest.write_bytes(b"GGUF-remote")
 
@@ -373,7 +374,7 @@ class ModelConfigTests(unittest.TestCase):
             library = _library(root, _SAMPLE)
             seen = []
 
-            def fake_download(url, dest, on_progress=None, client=None):
+            def fake_download(url, dest, on_progress=None, client=None, sha256=""):
                 seen.append(url)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(b"GGUF-remote")
@@ -412,7 +413,7 @@ class ModelConfigTests(unittest.TestCase):
             seen = []
             totals = []
 
-            def fake_download(url, dest, on_progress=None, client=None):
+            def fake_download(url, dest, on_progress=None, client=None, sha256=""):
                 seen.append(url)
                 payload = b"GGUF-remote"
                 if on_progress:
@@ -467,7 +468,7 @@ class ModelConfigTests(unittest.TestCase):
             original = __import__("neuralcomic.models", fromlist=["download_file"])
             previous = original.download_file
 
-            def fake_download(url, dest, on_progress=None, client=None):
+            def fake_download(url, dest, on_progress=None, client=None, sha256=""):
                 payload = b"GGUF-remote"
                 if on_progress:
                     on_progress(len(payload), len(payload))
@@ -703,6 +704,82 @@ class ModelConfigTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     download_file("https://huggingface.co/owner/name/resolve/main/page.gguf", bad, client=client)
             self.assertFalse(bad.exists())
+
+    def test_download_checks_a_sha256_while_the_bytes_arrive(self):
+        body = b"GGUFmodel"
+        digest = hashlib.sha256(body).hexdigest()
+
+        def ok(request):
+            return httpx.Response(200, content=body, headers={"content-length": str(len(body))})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = root / "model.gguf"
+            bad = root / "other.gguf"
+            with httpx.Client(transport=httpx.MockTransport(ok)) as client:
+                download_file(
+                    "https://huggingface.co/owner/name/resolve/main/model.gguf",
+                    good,
+                    client=client,
+                    sha256=digest,
+                )
+            self.assertEqual(good.read_bytes(), body)
+            with httpx.Client(transport=httpx.MockTransport(ok)) as client:
+                with self.assertRaises(RuntimeError):
+                    download_file(
+                        "https://huggingface.co/owner/name/resolve/main/model.gguf",
+                        bad,
+                        client=client,
+                        sha256="0" * 64,
+                    )
+            self.assertFalse(bad.exists())
+            self.assertFalse(bad.with_name(bad.name + ".part").exists())
+
+    def test_a_file_list_keeps_the_lfs_sha256(self):
+        from neuralcomic import models
+
+        oid = "ab" * 32
+        body = [{
+            "type": "file",
+            "path": "model.gguf",
+            "size": 10,
+            "oid": "cd" * 20,
+            "lfs": {"oid": oid, "size": 10},
+            "xetHash": "ef" * 32,
+        }]
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return body
+
+        with patch("neuralcomic.models.httpx.get", return_value=Response()):
+            found = models._tree_sizes("owner/name", "rev")
+        self.assertEqual(found["model.gguf"], (10, oid))
+
+    def test_a_github_release_digest_is_used_and_other_links_are_not(self):
+        from neuralcomic import models
+
+        digest = "12" * 32
+        payload = {"assets": [{"name": "tool.zip", "digest": f"sha256:{digest}"}]}
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return payload
+
+        models._gh_digests.clear()
+        with patch("neuralcomic.models.httpx.get", return_value=Response()):
+            found = models._published_sha256(
+                "https://github.com/ggml-org/llama.cpp/releases/download/b12125/tool.zip"
+            )
+        self.assertEqual(found, digest)
+        self.assertEqual(models._published_sha256("https://example.com/tool.zip"), "")
+        models._gh_digests.clear()
 
     def test_stopping_a_download_keeps_the_partial_file(self):
         from neuralcomic.models import DownloadCancelled

@@ -1,0 +1,6 @@
+* text=auto
+
+*.wav binary
+*.png binary
+*.ico binary
+*.pyc binary
