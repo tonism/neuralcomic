@@ -1,0 +1,10 @@
+{
+  "_comment": "Knobs for the story model. The game fills in any new knob when it starts and leaves numbers you changed alone. prose_overlap is how much of the previous scene's wording the next scene may reuse, from 0 to 1. 1 turns that check off. bible_overlap is how much of the opening prose must come from the bible it just wrote, from 0 to 1. 0 turns that check off. Later scenes do not use it. presence_penalty applies to a new scene and the opening, and nudges the model away from words it just used. opening_temperature is how random the first scene is, from 0 to 2. scene_temperature is the same knob for each scene after that. A model can set its own temperature, and that replaces both. state_aggregate is the aggregation hint, a whole number from 0 to 200. Once the world state has more lines than this, the next scene is asked to merge and retire facts. 0 asks whenever a line is already there. state_max is the most lines the sidebar keeps, from 0 to 200. Older lines drop off past that. 0 keeps none.",
+  "prose_overlap": 0.5,
+  "bible_overlap": 0.25,
+  "presence_penalty": 0.3,
+  "opening_temperature": 0.9,
+  "scene_temperature": 0.8,
+  "state_aggregate": 10,
+  "state_max": 24
+}

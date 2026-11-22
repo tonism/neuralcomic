@@ -1,0 +1,68 @@
+Neural Comic downloads third-party programs and model weights when a player
+needs them. Their licenses stay with them.
+
+Runtimes
+The first launch downloads these Windows builds into the vendor folder.
+The exact builds are tools.json, beside this file.
+
+- llama.cpp (MIT) — https://github.com/ggml-org/llama.cpp
+  CUDA 12.4. The story model runs in this program.
+- stable-diffusion.cpp (MIT) — https://github.com/leejet/stable-diffusion.cpp
+  Build master-1017-be48649, CUDA 12. The page is drawn in this program.
+- eSpeak NG (GPL-3.0-or-later) — https://github.com/espeak-ng/espeak-ng
+  Version 1.52.0. The instant voice, American English, lowest male variant.
+  The official Windows package is extracted into vendor\tts\espeak-ng.
+  It is not installed into Windows, and it does not need an administrator.
+  Neural Comic runs that program as a separate process. It is not linked
+  into the game. The GPL covers that program and its data, not the game.
+- sherpa-onnx (Apache-2.0) — https://github.com/k2-fsa/sherpa-onnx
+  Version 2.0.0. Supertonic speaks through this program.
+  That build also contains a copy of eSpeak NG, used only inside sherpa.
+- ONNX Runtime (MIT), shipped as a DLL beside sherpa-onnx
+- NVIDIA CUDA runtime libraries, the DLLs published with the llama.cpp
+  and stable-diffusion.cpp Windows CUDA builds
+- Python (PSF License). The game exe contains the Python that shows the
+  window. A second copy, embeddable Python 3.12.10, is installed into
+  vendor\python only when a player downloads the Chatterbox voice.
+- PyTorch (BSD-3-Clause) 2.11.0 with CUDA 12.8, installed with that
+  Chatterbox voice program — https://github.com/pytorch/pytorch
+  Chatterbox 0.1.7 is installed in that same program.
+
+Model weights
+The exe does not contain model weights. The model menu downloads a file
+after the player agrees. The list is models.json, beside this file.
+Each weight keeps the license of its publisher.
+
+- Supertonic 3 (OpenRAIL-M) — https://huggingface.co/Supertone/supertonic-3
+  The int8 pack published by sherpa-onnx as
+  sherpa-onnx-supertonic-3-tts-int8-2026-05-11. Arrives on first launch.
+  The fast voice, speaker M5.
+- ACE-Step 1.5 (MIT) — https://github.com/ace-step/ACE-Step-1.5
+  Weights from https://huggingface.co/ACE-Step/Ace-Step1.5
+  The larger ACE-Step 1.5 XL uses the same license and the same program.
+  Its diffusion weights come from
+  https://huggingface.co/ACE-Step/acestep-v15-xl-turbo
+  The smaller ACE-Step 1.5 Q4 is the same turbo model in a smaller file,
+  plus the 0.6B planner that model needs to keep a tempo.
+  Those weights come from
+  https://huggingface.co/Serveurperso/ACE-Step-1.5-GGUF
+  and run in acestep.cpp (MIT) — https://github.com/ServeurpersoCom/acestep.cpp
+  That runner is fetched into vendor\acestep when the Q4 model is downloaded.
+  It uses the Vulkan device.
+  Downloaded when a player chooses it. The game writes one instrumental
+  loop per cue and does not ship the weights. The full-size and XL models
+  run in vendor\music-python. That program is installed when either of
+  those models is downloaded.
+- Chatterbox Turbo (MIT) — https://github.com/resemble-ai/chatterbox
+  Weights from https://huggingface.co/ResembleAI/chatterbox-turbo
+  Downloaded when a player chooses it, and spoken by the separate Python
+  described above. The voice it copies is a short Supertonic M5 recording
+  shipped with the game, tools\narrator.wav.
+- Story and page models are the other entries in models.json. They are
+  fetched from Hugging Face at the revision named there. The files stay
+  under vendor\models.
+
+The CUDA libraries above come with the tools. A current NVIDIA driver
+still has to be installed on the machine, because Windows does not let
+an application ship a GPU driver. The Chatterbox voice program needs a
+driver that can run CUDA 12.8.

@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Neural Comic</title>
+  <link rel="stylesheet" href="/static/app.css?v=122">
+</head>
+<body>
+  <div id="compact" class="compact" aria-hidden="true">
+    <span>Compacting</span>
+    <div id="compact-meter" class="meter" aria-hidden="true"><div id="compact-fill"></div></div>
+    <span id="compact-spin" class="bar-spinner" hidden></span>
+  </div>
+  <div id="model-dock" class="model-dock">
+    <div class="model-icons">
+      <button type="button" id="model-text" class="icon-button" title="Story model" aria-label="Story model">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M5 6h14M5 12h14M5 18h9"/>
+        </svg>
+      </button>
+      <button type="button" id="model-image" class="icon-button" title="Art model" aria-label="Art model">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <rect x="4" y="5" width="16" height="14" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/>
+          <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M7 15l3.2-3.2 2.2 2.2L16 10.5 18 12.5"/>
+        </svg>
+      </button>
+      <button type="button" id="model-voice" class="icon-button" title="Voice model" aria-label="Voice model">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M5 10v4M9 7v10M12 4v16M15 8v8M19 10v4"/>
+        </svg>
+      </button>
+      <button type="button" id="model-music" class="icon-button" title="Music model" aria-label="Music model">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <circle cx="8" cy="16.5" r="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/>
+          <circle cx="16.5" cy="14.8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/>
+          <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M10.2 16.5V6.4l8.5-1.8v10.2"/>
+        </svg>
+      </button>
+    </div>
+    <div id="model-menu" class="model-menu">
+      <div id="model-menu-clip" class="model-menu-clip">
+      <div id="model-simple" class="model-pane is-on">
+        <div id="model-seats" class="choice-seats"></div>
+        <p id="model-policy" class="choice-policy"></p>
+        <div class="choice-actions">
+          <p id="model-simple-note" class="model-note"></p>
+          <button type="button" id="model-confirm" class="choice-primary">Download and play</button>
+        </div>
+      </div>
+      <div id="model-advanced" class="model-pane is-off" inert>
+        <div id="model-map" class="mem-map"></div>
+        <div id="model-seat-edit" class="choice-seats"></div>
+        <p id="model-place-label" class="model-section"></p>
+        <div id="model-places" class="place-row choice-places"></div>
+        <div id="model-list" class="model-tray"></div>
+        <div id="model-holds" class="model-holds"></div>
+        <div class="choice-actions">
+          <p id="model-note" class="model-note">The next scene uses these.</p>
+          <button type="button" id="model-cancel" class="choice-ghost">Cancel</button>
+          <button type="button" id="model-use" class="choice-primary">Use these</button>
+        </div>
+      </div>
+      </div>
+    </div>
+  </div>
+  <section id="prepare" class="screen">
+    <div class="loading-inner">
+      <p class="kicker">Preparing</p>
+      <h2 id="prepare-step" class="phase-line"></h2>
+      <p id="prepare-status" class="phase-line"></p>
+      <div class="estimate loading-estimate">
+        <div class="meter-slot">
+          <div id="prepare-meter" class="meter" aria-hidden="true"><div id="prepare-fill"></div></div>
+          <span id="prepare-spin" class="bar-spinner is-on"></span>
+        </div>
+      </div>
+      <div id="prepare-trouble" class="loading-trouble" aria-hidden="true">
+        <p id="prepare-trouble-text"></p>
+        <div class="trouble-actions">
+          <button type="button" id="prepare-retry" disabled>Try again</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="title" class="screen">
+    <div class="title-inner">
+      <div class="title-block">
+        <header class="title-head">
+          <img class="title-logo" src="/static/logo.svg?v=1" alt="" width="104" height="87">
+          <h1><span class="title-name">Neural Comic</span><span class="build"></span></h1>
+        </header>
+        <div class="lede-row">
+          <p class="lede">Choose a world</p>
+          <button type="button" id="reroll" class="icon-button" aria-label="New themes" title="New themes">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/>
+            </svg>
+          </button>
+        </div>
+        <div id="theme-status" class="status-line loading shown" aria-live="polite">
+          <div class="status-line-inner">
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="theme-alert" class="theme-alert" hidden aria-label="The worlds did not come back">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M12 4.5 3.5 19.5h17L12 4.5z"/>
+                <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M12 10v4.2"/>
+                <circle cx="12" cy="16.6" r="0.7" fill="currentColor" stroke="none"/>
+              </svg>
+            </span>
+            <button type="button" id="theme-retry" class="icon-button" hidden aria-label="Try again" title="Try again">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/>
+              </svg>
+            </button>
+            <span id="theme-status-text">Imagining new worlds</span>
+          </div>
+        </div>
+        <div id="prompts-slot">
+          <div id="prompts"></div>
+        </div>
+      </div>
+      <form id="theme-form" class="own-theme">
+        <label for="theme">Your own theme</label>
+        <div class="row">
+          <input id="theme" name="theme" maxlength="400" autocomplete="off" placeholder="describe a world">
+          <button type="button" id="style-open" class="icon-button" aria-haspopup="dialog" aria-controls="style-modal" aria-label="Styles" title="Styles">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M5 7h14M5 12h14M5 17h10"/>
+            </svg>
+          </button>
+          <button type="submit" id="begin">Begin</button>
+        </div>
+      </form>
+      <p id="health" class="health" hidden></p>
+      <div id="continues" class="continue-block" hidden>
+        <h2>Continue</h2>
+        <ul id="continue-list"></ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="loading" class="screen">
+    <div class="loading-inner">
+      <p class="kicker">Opening</p>
+      <h2 id="loading-theme"></h2>
+      <div id="loading-styles" class="loading-styles" hidden>
+        <button type="button" id="loading-styles-toggle" class="loading-styles-toggle" aria-expanded="true" aria-controls="loading-style-panel">
+          <span>Theme styles</span>
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M5 7h14M5 12h14M5 17h10"/></svg>
+        </button>
+        <div id="loading-style-panel" class="loading-style-panel open">
+          <div id="loading-style-slot"></div>
+        </div>
+      </div>
+      <div id="loading-lore" class="loading-lore"></div>
+      <div class="loading-wait">
+      <p id="loading-status" class="phase-line">Writing the world</p>
+      <div class="estimate loading-estimate">
+        <div class="meter-slot">
+          <div id="loading-meter" class="meter" aria-hidden="true"><div id="loading-fill"></div></div>
+          <span id="loading-spin" class="bar-spinner is-on"></span>
+        </div>
+        <span id="loading-late" class="meter-late"></span>
+        <span id="loading-expect" class="meter-expect"></span>
+      </div>
+      <p id="loading-eta"></p>
+      </div>
+      <div id="loading-trouble" class="loading-trouble" aria-hidden="true">
+      <p id="loading-trouble-text"></p>
+      <div class="trouble-actions">
+          <button type="button" id="loading-retry" disabled>Try again</button>
+          <button type="button" id="loading-skip" hidden>Skip</button>
+          <button type="button" id="loading-abort">Abort</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="stage" class="screen">
+    <aside id="sidebar">
+      <div>
+        <p class="kicker" id="theme-label"></p>
+        <p id="theme-style" class="theme-look" hidden></p>
+        <p class="scene-no" id="scene-no"></p>
+      </div>
+      <div class="state-block">
+        <h2>World state</h2>
+        <ul id="state-list"></ul>
+      </div>
+      <div class="side-actions">
+        <button type="button" id="replay" class="text-button" hidden>Replay scene</button>
+        <button type="button" id="finish" class="text-button" hidden>Finish this scene</button>
+        <button type="button" id="home" class="text-button">New theme</button>
+      </div>
+    </aside>
+    <div id="main">
+      <div id="frame-wrap"></div>
+      <div id="copy">
+        <p id="prose"></p>
+      </div>
+    </div>
+    <form id="dock" class="ready">
+      <div class="dock-stack">
+        <div id="decisions">
+          <div class="choices">
+            <button type="button" id="choice-0" class="choice" disabled></button>
+            <button type="button" id="choice-1" class="choice" disabled></button>
+            <button type="button" id="choice-2" class="choice" disabled></button>
+          </div>
+          <div class="or-rule" aria-hidden="true"><span>OR</span></div>
+          <div class="free-option">
+            <input id="action" maxlength="2000" autocomplete="off" placeholder="Write your own action" disabled>
+            <button type="submit" id="act" disabled>Do it</button>
+          </div>
+        </div>
+        <div id="work-layer">
+          <div class="estimate dock-estimate">
+            <div class="meter-slot">
+              <div id="work" class="meter"><div id="work-fill"></div></div>
+              <span id="work-spin" class="bar-spinner is-on"></span>
+            </div>
+            <span id="work-late" class="meter-late"></span>
+            <span id="work-expect" class="meter-expect"></span>
+          </div>
+          <p id="status" class="phase-line"></p>
+        </div>
+      </div>
+    </form>
+  </section>
+  <audio id="voice" preload="auto"></audio>
+  <div id="trouble" class="trouble" role="dialog" aria-modal="true" aria-labelledby="trouble-text" aria-hidden="true">
+    <div class="trouble-card">
+      <p id="trouble-text"></p>
+      <div class="trouble-actions">
+        <button type="button" id="trouble-retry" disabled>Try again</button>
+        <button type="button" id="trouble-skip" hidden>Skip</button>
+        <button type="button" id="trouble-abort">Abort</button>
+      </div>
+    </div>
+  </div>
+  <div id="model-ask" class="model-ask" hidden>
+    <div class="model-ask-card" role="dialog" aria-modal="true" aria-labelledby="model-ask-title">
+      <p id="model-ask-title"></p>
+      <p id="model-ask-body"></p>
+      <div class="trouble-actions">
+        <button type="button" id="model-ask-yes">Download</button>
+        <button type="button" id="model-ask-no">Not now</button>
+      </div>
+    </div>
+  </div>
+  <dialog id="style-modal" class="style-modal" aria-labelledby="style-modal-title">
+    <form>
+      <h2 id="style-modal-title">Styles</h2>
+      <p>Optional. A blank line is written with the first scene.</p>
+      <label for="style-writing">Writing
+        <input id="style-writing" maxlength="240" autocomplete="off" placeholder="short sentences, cold, no jokes">
+      </label>
+      <label for="style-art">Art
+        <input id="style-art" maxlength="240" autocomplete="off" placeholder="ink, grey-green, wet dusk">
+      </label>
+      <label for="style-narration">Narration
+        <input id="style-narration" maxlength="240" autocomplete="off" placeholder="close, slow, almost a whisper">
+      </label>
+      <label for="style-music">Music
+        <input id="style-music" maxlength="240" autocomplete="off" placeholder="low drone, dissonant strings">
+      </label>
+      <button type="submit" class="style-done">Done</button>
+    </form>
+  </dialog>
+  <script src="/static/app.js?v=171"></script>
+</body>
+</html>

@@ -1,0 +1,548 @@
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+from neuralcomic import config, pipeline, server, session_store
+from neuralcomic.director import apply_state, store_summary
+from neuralcomic.engines.image import (
+    _device_args,
+    _vram_budget,
+    claim_finished_page,
+    image_failure,
+    image_ready,
+    partial_image_path,
+)
+from neuralcomic.engines.llm import card_ready
+from neuralcomic.engines.llm import executable_name, listener_is_llama
+from neuralcomic.engines.speech import _synthesize_espeak, audio_ready
+
+
+def _png(done: bool) -> bytes:
+    body = b"\x89PNG\r\n\x1a\n" + b"x" * 20
+    if done:
+        body += b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    return body
+
+
+def _wav(complete: bool) -> bytes:
+    rest = b"WAVE" + b"\x00" * 32
+    declared = len(rest) if complete else len(rest) + 100
+    return b"RIFF" + struct.pack("<I", declared) + rest
+
+
+class SceneReadyTests(unittest.TestCase):
+    def test_a_skipped_page_and_voice_still_count_as_ready(self):
+        scene = {"panels": [{"skip_image": True, "skip_audio": True}]}
+        self.assertTrue(session_store.scene_complete(scene))
+        story = "a" * 32
+        self.assertTrue(session_store.scene_playable(story, scene, 0))
+        spoken = {"panels": [{"skip_image": True, "audio": "s0/p0.wav"}]}
+        self.assertTrue(session_store.scene_complete(spoken))
+        self.assertFalse(session_store.scene_playable(story, spoken, 0))
+
+
+class SkipFlagTests(unittest.TestCase):
+    def test_a_player_skip_stays_skipped_when_the_model_is_still_chosen(self):
+        panel = {"skip_audio": True}
+        self.assertTrue(pipeline.piece_skipped(panel, "skip_audio", False))
+        self.assertFalse(pipeline.piece_skipped(panel, "skip_music", False))
+        self.assertTrue(pipeline.piece_skipped({}, "skip_audio", True))
+
+    def test_skipping_narration_leaves_that_piece_out_of_the_scene(self):
+        panel = {"image": "s0/p0.png", "skip_audio": True}
+        self.assertTrue(pipeline.piece_skipped(panel, "skip_audio", False))
+        self.assertFalse(pipeline.piece_skipped(panel, "skip_image", False))
+
+    def test_the_loop_is_the_phase_after_the_page_and_the_narration(self):
+        steps = pipeline.phase_work(page=True, narration=True, music=True, music_on_card=True)
+        self.assertEqual(steps, [("draw", ["page", "narration"]), ("score", ["music"])])
+        skipped = pipeline.phase_work(page=True, narration=False, music=True, music_on_card=True)
+        self.assertEqual(skipped, [("draw", ["page"]), ("score", ["music"])])
+        shared = pipeline.phase_work(page=True, narration=True, music=True, music_on_card=False)
+        self.assertEqual(shared, [("draw", ["page", "narration", "music"])])
+
+
+class MusicDueTests(unittest.TestCase):
+    def test_a_saved_page_still_owes_its_loop(self):
+        session = {"scenes": [{"panels": [{"image": "s0/p0.png", "audio": "s0/p0.wav"}]}]}
+
+        class Choice:
+            engine = "acestep"
+            id = "ace-step-xl"
+
+        active = pipeline.runtime_models.active
+        ready = pipeline.music_engine.music_program_ready
+        pipeline.runtime_models.active = lambda role: Choice()
+        pipeline.music_engine.music_program_ready = lambda model_id: True
+        try:
+            self.assertTrue(pipeline._music_still_due(session, 0))
+            session["scenes"][0]["panels"][0]["music"] = "s0/music.wav"
+            self.assertFalse(pipeline._music_still_due(session, 0))
+            session["scenes"][0]["panels"][0].pop("music")
+            session["scenes"][0]["panels"][0]["skip_music"] = True
+            self.assertFalse(pipeline._music_still_due(session, 0))
+        finally:
+            pipeline.runtime_models.active = active
+            pipeline.music_engine.music_program_ready = ready
+
+
+class SummaryTests(unittest.TestCase):
+    def test_empty_summary_does_not_advance(self):
+        session = {"story_so_far": "You left the bay.", "summarized_through": 0}
+        self.assertFalse(store_summary(session, "<think>only a plan</think>", 3))
+        self.assertEqual(session["story_so_far"], "You left the bay.")
+        self.assertEqual(session["summarized_through"], 0)
+
+    def test_real_summary_is_stored(self):
+        session = {"story_so_far": "", "summarized_through": 0}
+        text = "You crossed the yard with the iron key and left the gate open behind you."
+        self.assertTrue(store_summary(session, text, 4))
+        self.assertIn("iron key", session["story_so_far"])
+        self.assertEqual(session["summarized_through"], 4)
+
+    def test_a_failed_summary_does_not_stop_the_story(self):
+        session = {
+            "id": "a" * 32,
+            "story_so_far": "You left the bay.",
+            "summarized_through": 0,
+            "scenes": [{"prose": "The rain kept the alley empty."}] * 10,
+        }
+        original = pipeline.llm.chat
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("text model hit its length limit")
+
+        pipeline.llm.chat = boom
+        try:
+            pipeline._compress_if_needed(session)
+        finally:
+            pipeline.llm.chat = original
+        self.assertEqual(session["summarized_through"], 0)
+        self.assertEqual(session["story_so_far"], "You left the bay.")
+
+    def test_cancelling_a_summary_still_stops_the_turn(self):
+        session = {
+            "id": "b" * 32,
+            "story_so_far": "",
+            "summarized_through": 0,
+            "scenes": [{"prose": "The rain kept the alley empty."}] * 10,
+        }
+        original = pipeline.llm.chat
+
+        def stop(*_args, **_kwargs):
+            raise pipeline.PipelineCancelled("cancelled")
+
+        pipeline.llm.chat = stop
+        try:
+            with self.assertRaises(pipeline.PipelineCancelled):
+                pipeline._compress_if_needed(session)
+        finally:
+            pipeline.llm.chat = original
+        self.assertEqual(session["summarized_through"], 0)
+
+    def test_five_scenes_do_not_ask_for_a_summary(self):
+        session = {
+            "id": "c" * 32,
+            "story_so_far": "",
+            "summarized_through": 0,
+            "scenes": [{"prose": "The rain kept the alley empty."}] * 5,
+        }
+        original = pipeline.llm.chat
+        called = False
+
+        def chat(*_args, **_kwargs):
+            nonlocal called
+            called = True
+            return "x" * 80
+
+        pipeline.llm.chat = chat
+        try:
+            pipeline._compress_if_needed(session)
+        finally:
+            pipeline.llm.chat = original
+        self.assertFalse(called)
+
+    def test_seven_scenes_wait_for_a_full_batch(self):
+        session = {
+            "id": "d" * 32,
+            "story_so_far": "",
+            "summarized_through": 0,
+            "scenes": [{"prose": "The rain kept the alley empty."}] * 7,
+        }
+        original = pipeline.llm.chat
+        called = False
+
+        def chat(*_args, **_kwargs):
+            nonlocal called
+            called = True
+            return "x" * 80
+
+        pipeline.llm.chat = chat
+        try:
+            pipeline._compress_if_needed(session)
+        finally:
+            pipeline.llm.chat = original
+        self.assertFalse(called)
+
+    def test_a_backlog_folds_one_batch_at_a_time(self):
+        session = {
+            "id": "e" * 32,
+            "story_so_far": "",
+            "summarized_through": 0,
+            "scenes": [{"prose": "The rain kept the alley empty."}] * 20,
+        }
+        original = pipeline.llm.chat
+        calls = []
+
+        def chat(*_args, **_kwargs):
+            calls.append(1)
+            return "The alley stayed empty and the rain never let up on the street."
+
+        pipeline.llm.chat = chat
+        try:
+            pipeline._fold_ready_batches(session)
+        finally:
+            pipeline.llm.chat = original
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(session["summarized_through"], 16)
+
+    def test_a_failed_batch_is_retried_quietly(self):
+        session = {
+            "id": "f" * 32,
+            "story_so_far": "",
+            "summarized_through": 0,
+            "scenes": [{"prose": "The rain kept the alley empty."}] * 10,
+        }
+        original = pipeline.llm.chat
+        calls = []
+
+        def chat(*_args, **_kwargs):
+            calls.append(1)
+            raise RuntimeError("summary missed")
+
+        pipeline.llm.chat = chat
+        try:
+            pipeline._fold_ready_batches(session)
+        finally:
+            pipeline.llm.chat = original
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(session["summarized_through"], 0)
+
+    def test_a_miss_during_scene_load_stops_the_scene(self):
+        session = {
+            "id": "f" * 32,
+            "story_so_far": "",
+            "summarized_through": 0,
+            "scenes": [{"prose": "The rain kept the alley empty."}] * 10,
+        }
+        original = pipeline.llm.chat
+        calls = []
+
+        def chat(*_args, **_kwargs):
+            calls.append(1)
+            raise RuntimeError("summary missed")
+
+        pipeline.llm.chat = chat
+        try:
+            with self.assertRaises(RuntimeError) as caught:
+                pipeline._fold_ready_batches(session, required=True)
+        finally:
+            pipeline.llm.chat = original
+        self.assertIn("folded into memory", str(caught.exception))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(session["summarized_through"], 0)
+
+    def test_compaction_time_stays_out_of_the_model_menu(self):
+        import tempfile
+        from pathlib import Path
+
+        from neuralcomic import timings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            timings._compact_override = Path(tmp)
+            timings._model_override = Path(tmp)
+            try:
+                timings.remember_compact(12.5, "qwen36-35b:hybrid")
+                timings.remember_compact(9.5, "qwen36-35b:hybrid")
+                self.assertEqual(timings.compact_average("qwen36-35b:hybrid"), 11)
+                self.assertIsNone(timings.compact_average("qwen36-35b:cpu"))
+                self.assertIsNone(timings.load_average("text", "qwen36-35b", "hybrid"))
+                timings._scene_override = Path(tmp)
+                (Path(tmp) / "timings.json").write_text("[40, 50]", encoding="utf-8")
+                self.assertIsNone(timings.average("text:qwen36-35b:hybrid|image:flux2-klein:gpu|voice:kokoro:cpu"))
+                timings.remember(22, "text:qwen36-35b:hybrid|image:flux2-klein:gpu|voice:kokoro:cpu")
+                self.assertEqual(
+                    timings.average("text:qwen36-35b:hybrid|image:flux2-klein:gpu|voice:kokoro:cpu"),
+                    22,
+                )
+                self.assertIsNone(timings.average("text:qwen35-9b:cpu|image:none:cpu|voice:plain:cpu"))
+            finally:
+                timings._compact_override = None
+                timings._model_override = None
+                timings._scene_override = None
+
+
+class StateTests(unittest.TestCase):
+    def test_new_facts_replace_the_oldest(self):
+        current = [f"fact {index}" for index in range(24)]
+        updated = apply_state(current, ["newest fact"], [])
+        self.assertEqual(len(updated), 24)
+        self.assertEqual(updated[-1], "newest fact")
+        self.assertNotIn("fact 0", updated)
+        self.assertIn("fact 1", updated)
+
+
+class MediaFileTests(unittest.TestCase):
+    def test_png_and_wav_need_a_finished_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_png = root / "good.png"
+            bad_png = root / "bad.png"
+            good_wav = root / "good.wav"
+            bad_wav = root / "bad.wav"
+            good_png.write_bytes(_png(True))
+            bad_png.write_bytes(_png(False))
+            good_wav.write_bytes(_wav(True))
+            bad_wav.write_bytes(_wav(False))
+            self.assertTrue(image_ready(good_png))
+            self.assertFalse(image_ready(bad_png))
+            self.assertTrue(audio_ready(good_wav))
+            self.assertFalse(audio_ready(bad_wav))
+
+    def test_temporary_page_keeps_a_png_name(self):
+        self.assertEqual(partial_image_path(Path("s0") / "p0.png").name, "p0.part.png")
+
+    def test_page_saved_under_the_old_temporary_name_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "p0.png"
+            leftover = root / "p0.png.part.png"
+            leftover.write_bytes(_png(True))
+            self.assertTrue(claim_finished_page(output))
+            self.assertTrue(image_ready(output))
+            self.assertFalse(leftover.exists())
+
+    def test_parallel_status_names_both_jobs(self):
+        self.assertEqual(
+            pipeline._media_detail(True, True, done=False),
+            "Drawing the page and recording the narration",
+        )
+        self.assertEqual(
+            pipeline._media_detail(True, False, done=False),
+            "Drawing the page",
+        )
+        self.assertEqual(
+            pipeline._media_detail(False, True, done=True),
+            "The narration is ready",
+        )
+        self.assertEqual(
+            pipeline._media_detail(True, True, True, done=False),
+            "Drawing the page, recording the narration, and composing the music",
+        )
+        self.assertEqual(
+            pipeline._media_detail(False, False, True, done=False),
+            "Composing the music",
+        )
+        self.assertEqual(
+            pipeline._catchup_detail(False, False, True, True, True, False),
+            "The scene is open. The music is still being composed.",
+        )
+
+
+class SaveTests(unittest.TestCase):
+    def setUp(self):
+        self._saves = config.SAVES
+        self.tmp = tempfile.TemporaryDirectory()
+        config.SAVES = Path(self.tmp.name)
+
+    def tearDown(self):
+        config.SAVES = self._saves
+        self.tmp.cleanup()
+
+    def test_prune_drops_older_scenes_and_unreferenced_files(self):
+        session_id = "ab" * 16
+        folder = config.SAVES / session_id
+        (folder / "s0").mkdir(parents=True)
+        (folder / "s1").mkdir()
+        (folder / "s0" / "p0.png").write_bytes(b"old")
+        (folder / "s1" / "p0.png").write_bytes(b"png")
+        (folder / "s1" / "p0.wav").write_bytes(b"wav")
+        (folder / "s1" / "extra.png").write_bytes(b"x")
+        (folder / "notes.tmp").write_text("x", encoding="utf-8")
+        session = {
+            "id": session_id,
+            "scenes": [
+                {"panels": [{"image": "s0/p0.png", "audio": "s0/p0.wav"}]},
+                {"panels": [{"image": "s1/p0.png", "audio": "s1/p0.wav"}]},
+            ],
+        }
+        session_store.prune_finished_media(session)
+        self.assertFalse((folder / "s0").exists())
+        self.assertFalse((folder / "s1" / "extra.png").exists())
+        self.assertFalse((folder / "notes.tmp").exists())
+        self.assertTrue((folder / "s1" / "p0.png").is_file())
+        self.assertTrue((folder / "s1" / "p0.wav").is_file())
+
+    def test_unfinished_scene_keeps_its_files(self):
+        session_id = "cd" * 16
+        folder = config.SAVES / session_id
+        (folder / "s0").mkdir(parents=True)
+        (folder / "s0" / "p0.png").write_bytes(b"png")
+        session = {"id": session_id, "scenes": [{"panels": [{"image": "s0/p0.png", "audio": None}]}]}
+        session_store.prune_finished_media(session)
+        self.assertTrue((folder / "s0" / "p0.png").is_file())
+
+    def test_media_paths_reject_traversal(self):
+        session_id = "ef" * 16
+        folder = config.SAVES / session_id / "s0"
+        folder.mkdir(parents=True)
+        (folder / "p0.png").write_bytes(b"png")
+        (folder / "music.wav").write_bytes(b"wav")
+        self.assertEqual(server.resolve_media(session_id, "s0", "p0.png"), (folder / "p0.png").resolve())
+        self.assertEqual(server.resolve_media(session_id, "s0", "music.wav"), (folder / "music.wav").resolve())
+        self.assertIsNone(server.resolve_media("../" + session_id, "s0", "p0.png"))
+        self.assertIsNone(server.resolve_media(session_id, "..", "p0.png"))
+        self.assertIsNone(server.resolve_media(session_id, "s0", "../session.json"))
+        self.assertIsNone(server.resolve_media(session_id, "s0", "p1.png"))
+
+
+class ProcessTests(unittest.TestCase):
+    def test_only_llama_server_is_ours_to_stop(self):
+        line = '"llama-server.exe","99","Console","1","12,345 K"'
+        self.assertEqual(executable_name(line), "llama-server.exe")
+        self.assertTrue(listener_is_llama("Llama-Server.exe"))
+        self.assertFalse(listener_is_llama("python.exe"))
+        self.assertFalse(listener_is_llama(""))
+        self.assertEqual(executable_name("INFO: No tasks are running"), "")
+
+    def test_delete_is_blocked_only_for_the_story_being_made(self):
+        session_id = "12" * 16
+        other = "34" * 16
+        pipeline._turn_lock.acquire()
+        pipeline._active_id = session_id
+        try:
+            self.assertTrue(pipeline.turn_busy())
+            self.assertTrue(pipeline.blocks_delete(session_id))
+            self.assertFalse(pipeline.blocks_delete(other))
+        finally:
+            pipeline._active_id = None
+            pipeline._turn_lock.release()
+
+    def test_closing_the_window_drops_a_queued_story_model(self):
+        from neuralcomic.engines import proc
+
+        pipeline._queued_text = ("qwen36-35b", "cpu", True)
+        proc.request_close()
+        try:
+            pipeline.flush_queued_text(ignore_turn=True)
+            self.assertIsNone(pipeline.queued_text())
+        finally:
+            proc._closing.clear()
+            proc.clear_cancel()
+            pipeline._queued_text = None
+
+    def test_an_abort_lapses_once_the_scene_has_left(self):
+        from neuralcomic.engines import proc
+
+        proc.request_cancel()
+        try:
+            pipeline.settle_cancel()
+            self.assertFalse(proc.cancelled())
+            proc.request_cancel()
+            pipeline._turn_lock.acquire()
+            try:
+                pipeline.settle_cancel()
+                self.assertTrue(proc.cancelled())
+            finally:
+                pipeline._turn_lock.release()
+        finally:
+            proc.clear_cancel()
+
+    def test_the_story_model_stays_down_while_the_window_closes(self):
+        from neuralcomic.engines import proc
+
+        proc.request_close()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                pipeline.llm.start()
+        finally:
+            proc._closing.clear()
+            proc.clear_cancel()
+
+
+class MachineTests(unittest.TestCase):
+    def test_webview2_version_needs_a_real_build(self):
+        self.assertFalse(config.webview2_version_ok(None))
+        self.assertFalse(config.webview2_version_ok("0.0.0.0"))
+        self.assertTrue(config.webview2_version_ok("131.0.2903.48"))
+
+    def test_build_5_is_release_1_5_0(self):
+        from neuralcomic import __build__, __version__
+
+        self.assertEqual(__build__, 5)
+        self.assertEqual(__version__, "1.5.0")
+
+
+class InstantVoiceTests(unittest.TestCase):
+    def test_a_missing_program_is_reported_as_missing(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "p0.wav"
+            with patch("neuralcomic.engines.speech.runtime_models.active", return_value=type("Choice", (), {"id": "espeak"})()), \
+                 patch("neuralcomic.engines.speech.config.espeak_dir", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "not installed"):
+                    _synthesize_espeak("Hello.", output)
+
+
+class ImagePlacementTests(unittest.TestCase):
+    def test_both_slices_the_graph_and_keeps_the_text_encoder_on_the_cpu(self):
+        help_text = "--offload-to-cpu\n--backend\n--vae-tiling\n"
+        args = _device_args(help_text, "hybrid")
+        self.assertIn("--offload-to-cpu", args)
+        self.assertEqual(args[args.index("--backend") + 1], "te=cpu")
+        self.assertNotIn("diffusion=cuda0", args)
+        self.assertIn("--vae-tiling", args)
+        cpu = _device_args(help_text, "cpu")
+        self.assertEqual(cpu[cpu.index("--backend") + 1], "cpu")
+
+    def test_a_tight_card_gets_a_budget_that_cuts_the_graph(self):
+        help_text = "--offload-to-cpu\n--backend\n--vae-tiling\n--max-vram\n"
+        args = _device_args(help_text, "hybrid", 4200)
+        self.assertEqual(args[args.index("--max-vram") + 1], "3.48")
+        self.assertEqual(_vram_budget(5600), "4.84")
+        self.assertIsNone(_vram_budget(None))
+        self.assertNotIn("--max-vram", _device_args(help_text, "hybrid", None))
+        self.assertNotIn("--max-vram", _device_args(help_text, "cpu", 4200))
+
+    def test_a_short_card_names_the_drawing_step_and_how_much_memory_it_needed(self):
+        drawing = (
+            "model manager cannot make enough memory available on CUDA0: "
+            "need 1258.02 MB device / 746.02 MB budget, available 1084.62 MB device\n"
+            "flux3 segment 1/1 (graph) failed during workspace capacity check\n"
+            "Diffusion model sampling failed"
+        )
+        self.assertEqual(
+            image_failure(drawing),
+            "The card ran out of memory while drawing the page. It needed 1258 MB and had 1084 MB free.",
+        )
+        reading = (
+            "need 900 MB device, available 400 MB device\n"
+            "qwen3 segment 1/1 (graph) failed during workspace capacity check"
+        )
+        self.assertEqual(
+            image_failure(reading),
+            "The card ran out of memory while reading the scene for the picture. It needed 900 MB and had 400 MB free.",
+        )
+        self.assertEqual(image_failure("sampling failed"), "The page failed while drawing.")
+        self.assertEqual(image_failure("the prompt was empty"), "The page could not be drawn.")
+
+    def test_the_page_waits_until_the_story_model_has_left_the_card(self):
+        self.assertTrue(card_ready(4000, 6144, 4000))
+        self.assertFalse(card_ready(1200, 6144, 1100))
+        self.assertTrue(card_ready(1800, 6144, 1100))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,33 @@
+{
+  "_comment": "Links for the tools this game downloads. Change a link and start the game again. A tool already on this PC is kept until its link changes. This file is written once, when it is missing, and edits are left in place. Chatterbox is the voice program. Music is the program for the full and XL loops. Both name a package, a Python, and a torch build. Q4 fetches its own runner with that model.",
+  "llama": [
+    "https://github.com/ggml-org/llama.cpp/releases/download/b12125/llama-b12125-bin-win-cuda-12.4-x64.zip",
+    "https://github.com/ggml-org/llama.cpp/releases/download/b12125/cudart-llama-bin-win-cuda-12.4-x64.zip"
+  ],
+  "sd": [
+    "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1017-be48649/sd-master-be48649-bin-win-cuda12-x64.zip",
+    "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1017-be48649/cudart-sd-bin-win-cu12-x64.zip"
+  ],
+  "sherpa": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.0/sherpa-onnx-v2.0.0-win-x64-shared-MT-Release.tar.bz2",
+  "supertonic": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2",
+  "espeak": "https://github.com/espeak-ng/espeak-ng/releases/download/1.52.0/espeak-ng.msi",
+  "music": {
+    "package": "https://github.com/ace-step/ACE-Step-1.5/archive/ca1e85fe9430179831e6bc6be790c332190a3866.tar.gz",
+    "runner": "https://www.serveurperso.com/temp/acestep.cpp-win64/build/Release/",
+    "python": "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
+    "torch_index": "https://download.pytorch.org/whl/cu128",
+    "torch": [
+      "torch==2.11.0+cu128",
+      "torchaudio==2.11.0+cu128"
+    ]
+  },
+  "chatterbox": {
+    "package": "chatterbox-tts==0.1.7",
+    "python": "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
+    "torch_index": "https://download.pytorch.org/whl/cu128",
+    "torch": [
+      "torch==2.11.0+cu128",
+      "torchaudio==2.11.0+cu128"
+    ]
+  }
+}

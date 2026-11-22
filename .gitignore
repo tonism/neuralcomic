@@ -1,0 +1,15 @@
+vendor/
+saves/
+dist/
+build/
+NeuralComic.exe
+__pycache__/
+*.pyc
+.venv/
+*.log
+*.log.*
+runtime-models.json
+.cache/
+.cursor/
+*.zippp
+lab/

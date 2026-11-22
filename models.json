@@ -1,0 +1,112 @@
+{
+  "models": [
+    {
+      "source": "hf",
+      "target": "tiiuae/Falcon-H1-0.5B-Instruct-GGUF@9bf0c2d4391cf4850aa62bfee1d8fe71afba8be2/Falcon-H1-0.5B-Instruct-Q4_K_M.gguf",
+      "comment": "Very fast, plain scattered scenes",
+      "temperature": 0.3,
+      "remind": true
+    },
+    {
+      "source": "hf",
+      "target": "ibm-granite/granite-4.1-3b-GGUF@ab4701481089b58a082ef63cc1cee738887293ff/granite-4.1-3b-Q3_K_M.gguf",
+      "comment": "Fast, one plain continuous scene",
+      "ngram": true
+    },
+    {
+      "source": "hf",
+      "target": "bartowski/Mistral-7B-Instruct-v0.3-GGUF@61fd4167fff3ab01ee1cfe0da183fa27a944db48/Mistral-7B-Instruct-v0.3-Q2_K.gguf",
+      "comment": "Plain scenes in a continuous world",
+      "ngram": true
+    },
+    {
+      "source": "hf",
+      "target": "techwithsergiu/Qwen3.5-text-9B-GGUF@dc190e4e53f03402f514751975e0c26c7f1fe5db/Qwen3.5-text-9B-Q4_K_M.gguf",
+      "comment": "Slow, populated scenes in a solid world"
+    },
+    {
+      "source": "hf",
+      "target": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF@5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf",
+      "comment": "Quick, vivid scenes in a strong world",
+      "draft": 2
+    },
+    {
+      "source": "hf",
+      "target": "WeReCooking/Anima-v1.0-Turbo-AIO-Q4_K@88dcc6abfaa73cb0277eb717109dc5d96aafb830/Anima-base-v1.0-Turbo-AIO-Q4_K.gguf",
+      "name": "Anima AIO",
+      "comment": "Fast, simple repeated panels",
+      "steps": 8,
+      "cfg": 1,
+      "reuse": false
+    },
+    {
+      "source": "hf",
+      "target": "Abiray/Anima-turbo-v1.0-GGUF@f54210b8c663552518b2caf01b8132a765e86628/anima-turbo-v1.0-Q4_K_M.gguf",
+      "comment": "Fast, drawn pages",
+      "steps": 8,
+      "cfg": 1,
+      "reuse": false
+    },
+    {
+      "source": "hf",
+      "target": "leejet/Z-Image-Turbo-GGUF@c61c0e422dc8b541b7548cf33a4ef8302b0f8085/z_image_turbo-Q4_K.gguf",
+      "comment": "Sharp, detailed pages",
+      "steps": 8,
+      "cfg": 1,
+      "reuse": false
+    },
+    {
+      "source": "hf",
+      "target": "DogukanUrker/Qwen-Image-2.1-Turbo-GGUF@fdfe07bb0a774b8071c0e61bcc0cb296a6f2a8ea/qwen-image-2.1-turbo-Q6_K.gguf",
+      "comment": "Slow, rich painted pages",
+      "steps": 8,
+      "cfg": 1,
+      "reuse": false
+    },
+    {
+      "source": "none",
+      "target": "image"
+    },
+    {
+      "source": "espeak",
+      "target": "vendor/tts/espeak-ng",
+      "comment": "Instant, and robotic"
+    },
+    {
+      "source": "supertonic",
+      "target": "vendor/tts/supertonic",
+      "comment": "Fast, with the occasional wrong emphasis"
+    },
+    {
+      "source": "hf",
+      "target": "ResembleAI/chatterbox-turbo@749d1c1a46eb10492095d68fbcf55691ccf137cd",
+      "comment": "Slow, with detailed emphases"
+    },
+    {
+      "source": "none",
+      "target": "voice"
+    },
+    {
+      "source": "hf",
+      "target": "Serveurperso/ACE-Step-1.5-GGUF@666ac70204440867d8c01ba4b119cc79c95b370a",
+      "name": "ACE-Step 1.5 Q4",
+      "comment": "Fast, sparse music loops"
+    },
+    {
+      "source": "hf",
+      "target": "ACE-Step/Ace-Step1.5@19671f406d603126926c1b7e2adc169acbcade22",
+      "name": "ACE-Step 1.5",
+      "comment": "Melodic music loops"
+    },
+    {
+      "source": "hf",
+      "target": "ACE-Step/acestep-v15-xl-turbo@d4a0b288b83ebb7e25a8c0b32c573c22e134e8ee",
+      "name": "ACE-Step 1.5 XL",
+      "comment": "Slow, rich music loops"
+    },
+    {
+      "source": "none",
+      "target": "music"
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+Neural Comic
+
+This game runs on your computer. It does not send the story anywhere.
+
+You need Windows, a current NVIDIA driver, and the Microsoft WebView2 runtime.
+WebView2 is already on most Windows 10 and 11 PCs. If the game asks for it,
+install it from Microsoft and start again. Windows may ask for confirmation
+before it runs this program.
+
+Start NeuralComic.exe. The first time, the game downloads the story, page,
+and narration tools. That is a few gigabytes, and it shows on a Preparing
+screen. When that finishes, open the model menu at the top and choose a
+story model. The game asks before it downloads a file. The world list
+appears once that model is on this PC. The first window can take a moment
+to open.
+
+Page, voice, and music are in that same menu. The first download includes
+a music model when one fits on this PC. eSpeak NG is the instant voice.
+Supertonic 3 is the fast voice. Both come with the tools. Chatterbox
+installs its voice program the first time you choose it, then the weights.
+ACE-Step and ACE-Step XL install their music program the same way. Q4
+fetches its small runner with its weights.
+If a page, a narration, or a loop fails, you can skip it and keep the scene.
+The story cannot be skipped.
+
+Stories are saved in the saves folder next to this file. To update, replace
+NeuralComic.exe. Leave the saves folder and the vendor folder where they are.
+
+models.json, next to this file, is the list of models the menu can offer.
+The built-in models and the notes under them are part of the game, and the
+game writes them back when it starts. Add a model there to make it appear.
+Restart the game after you edit that file.
+
+tools.json, next to this file, is the links for the tools the game downloads.
+Change a link and start the game again to fetch that build. The game writes
+this file once, when it is missing, and leaves your edits in place.
+
+The words of the whole story are kept. The picture and the narration on screen
+are the scene you are playing.
+
+The game listens only on this computer, on port 7860. If it says that port is
+already in use, close the other program (or the other copy of Neural Comic)
+and start again.
+
+If something goes wrong, neuralcomic.log next to this file has the details.
+Third-party licenses are in THIRD_PARTY_NOTICES.txt.
