@@ -1,11 +1,25 @@
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from neuralcomic import runtime_models
+from neuralcomic import config, runtime_models
+from neuralcomic.models import ModelLibrary
 
 
 GB = 1_000_000_000
+
+
+def stand_in_library(root: Path) -> ModelLibrary:
+    """A catalog whose weights are tiny files, so a choice does not need the real models."""
+    voice = root / "vendor" / "tts" / "supertonic"
+    voice.mkdir(parents=True)
+    for name in config.SUPERTONIC_FILES:
+        (voice / name).write_bytes(b"x" * 1100)
+    story = root / "vendor" / "models" / "llm" / "Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf"
+    story.parent.mkdir(parents=True)
+    story.write_bytes(b"GGUF" + bytes(1_000_000 - 4))
+    return ModelLibrary(root, config.ROOT / "models.json")
 
 
 class PlacementTests(unittest.TestCase):
@@ -144,13 +158,19 @@ class HoldTests(unittest.TestCase):
             runtime_models._root_override = Path(folder)
             original = runtime_models.free_memory
             runtime_models.free_memory = lambda: (4 * GB, 4 * GB, 20 * GB, 20 * GB)
+            library = stand_in_library(Path(folder))
             try:
-                self.assertTrue(runtime_models.holds("image"))
-                self.assertFalse(runtime_models.holds("voice"))
-                runtime_models.set_hold("voice", False)
-                runtime_models.select("voice", "supertonic", "cpu")
-                self.assertFalse(runtime_models.holds("voice"))
-                self.assertTrue(runtime_models.holds("image"))
+                with (
+                    patch.object(config, "library", library),
+                    patch("neuralcomic.models._card", return_value=None),
+                    patch("neuralcomic.setup_tools.voice_needed", return_value=False),
+                ):
+                    self.assertTrue(runtime_models.holds("image"))
+                    self.assertFalse(runtime_models.holds("voice"))
+                    runtime_models.set_hold("voice", False)
+                    runtime_models.select("voice", "supertonic", "cpu")
+                    self.assertFalse(runtime_models.holds("voice"))
+                    self.assertTrue(runtime_models.holds("image"))
             finally:
                 runtime_models.free_memory = original
                 runtime_models._root_override = None
@@ -370,7 +390,9 @@ class SelectionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             runtime_models._root_override = Path(folder)
-            snap = runtime_models.select("text", "qwen36-35b", "hybrid")
+            library = stand_in_library(Path(folder))
+            with patch.object(config, "library", library), patch("neuralcomic.models._card", return_value=None):
+                snap = runtime_models.select("text", "qwen36-35b", "hybrid")
             saved = json.loads((Path(folder) / "runtime-models.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["text"], {"id": "qwen36-35b", "device": "hybrid"})
         self.assertEqual(saved["image"]["id"], "")
