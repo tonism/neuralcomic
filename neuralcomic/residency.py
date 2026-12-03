@@ -58,21 +58,129 @@ class Dropped(Exception):
     """A preload was stopped while it was still coming up."""
 
 
-def ask_for(weight: int, device: str, total_vram: int, peak: tuple[int, int] | None) -> tuple[int, int]:
-    """Commit and card memory this placement needs.
+# The folder ACE-Step downloads is about twice the weights it loads.
+# These measured working sets stand in until a run records its own mark.
+_KNOWN_SET = {
+    ("music", "ace-step"): 5_000_000_000,
+    ("music", "ace-step-xl"): 12_000_000_000,
+}
 
-    A recorded high-water mark is that need. The first run uses the file
-    size, and a mixed or GPU placement also wants the card to itself.
+
+def known_working_set(role: str, model_id: str) -> int:
+    """A shipped model's measured size, or zero when the file is the only guess."""
+    return _KNOWN_SET.get((role, model_id), 0)
+
+
+def working_set(
+    weight: int,
+    device: str,
+    peak: tuple[int, int] | None,
+    *,
+    role: str = "",
+    model_id: str = "",
+) -> int:
+    """Bytes this placement holds.
+
+    A run's high-water mark replaces the file. A GPU mark only raises that
+    number: a partial reading must not make the card load look smaller than
+    the file. Mixed and RAM marks can be smaller, because those runners do
+    not hold the whole file.
     """
-    if peak is not None and (int(peak[1]) > 0 or device == "cpu" or total_vram <= 0):
-        return max(0, int(peak[0])), max(0, int(peak[1]))
-    commit = max(0, int(peak[0])) if peak is not None else max(0, int(weight))
-    if device == "cpu" or total_vram <= 0:
-        return commit, 0
-    room = max(0, total_vram - LOW_VRAM)
+    prior = _KNOWN_SET.get((role, model_id), max(0, int(weight)))
+    if peak is None:
+        return prior
+    measured = max(0, int(peak[0]), int(peak[1]))
+    if measured <= 0:
+        return prior
     if device == "gpu":
-        return commit, min(commit, room) if commit else room
-    return commit, room
+        return max(prior, measured)
+    return measured
+
+
+def placement_ask(
+    weight: int,
+    device: str,
+    total_vram: int,
+    peak: tuple[int, int] | None,
+    *,
+    role: str = "",
+    model_id: str = "",
+) -> tuple[int, int]:
+    """Commit and card bytes to hand to fits().
+
+    fits() keeps LOW_COMMIT free after the commit number. A GPU ask already
+    includes LOW_VRAM, so the card must hold the working set plus that
+    cushion. Mixed spills onto whatever card is free, so it only needs the
+    cushion itself; the working set still has to fit in commit.
+    """
+    held = working_set(weight, device, peak, role=role, model_id=model_id)
+    if held <= 0:
+        return 0, 0
+    if device == "cpu" or total_vram <= 0:
+        return held, 0
+    if device == "gpu":
+        return held, held + LOW_VRAM
+    return held, LOW_VRAM
+
+
+def judge(
+    weight: int,
+    device: str,
+    free_commit: int,
+    free_vram: int,
+    total_vram: int,
+    peak: tuple[int, int] | None,
+    *,
+    role: str = "",
+    model_id: str = "",
+) -> dict:
+    """The menu and the loader share this answer.
+
+    gpu_bytes and ram_bytes are the bar. ask_commit and ask_vram are what
+    fits() checks. A short card is reported before a short commit.
+    """
+    card = max(0, int(total_vram), int(free_vram))
+    held = working_set(weight, device, peak, role=role, model_id=model_id)
+    ask_commit, ask_vram = placement_ask(
+        weight, device, card, peak, role=role, model_id=model_id,
+    )
+    ok = fits(free_commit, free_vram, ask_commit, ask_vram, card, strict=False)
+    if device == "gpu" and card > 0:
+        gpu, ram = held, 0
+    elif device == "cpu" or card <= 0:
+        gpu, ram = 0, held
+    else:
+        room = max(0, int(free_vram) - LOW_VRAM)
+        gpu = min(held, room)
+        ram = held - gpu
+    reason = ""
+    if device == "gpu" and (card <= 0 or free_vram < held + LOW_VRAM):
+        reason = "Needs more GPU memory"
+    elif device == "hybrid" and free_vram < LOW_VRAM:
+        reason = "Needs a little free GPU memory"
+    elif not ok:
+        reason = "Needs more RAM"
+    return {
+        "fits": not reason,
+        "reason": reason,
+        "gpu_bytes": gpu,
+        "ram_bytes": ram,
+        "ask_commit": ask_commit,
+        "ask_vram": ask_vram,
+    }
+
+
+def ask_for(
+    weight: int,
+    device: str,
+    total_vram: int,
+    peak: tuple[int, int] | None,
+    *,
+    role: str = "",
+    model_id: str = "",
+) -> tuple[int, int]:
+    """Commit and card memory this placement needs. The menu uses judge()."""
+    return placement_ask(weight, device, total_vram, peak, role=role, model_id=model_id)
 
 
 def shown_peak(role: str, peak: tuple[int, int] | None) -> tuple[int, int] | None:
@@ -95,41 +203,23 @@ def start_ask(
     device: str,
     total_vram: int,
     peak: tuple[int, int] | None,
+    model_id: str = "",
 ) -> tuple[int, int]:
-    """What a start is allowed to insist on.
-
-    A mixed loop sizes itself to the free card. Asking for the whole card
-    refuses a take the program can still run. Narration with no private
-    mark asks for its file, and an unknown file is allowed to try.
-    """
-    peak = shown_peak(role, peak)
-    if role == "voice" and peak is None:
-        commit = max(0, int(weight))
-        if device == "cpu" or total_vram <= 0 or commit <= 0:
-            return commit, 0
-        room = max(0, total_vram - LOW_VRAM)
-        return commit, min(commit, room)
-    commit, vram = load_ask(weight, device, total_vram, peak)
-    if role == "music" and device == "hybrid" and (peak is None or int(peak[1]) <= 0):
-        return commit, 0
-    # A mixed story model spills onto the CPU. With no card reading, the
-    # general rule asks for the whole card, and that refuses a small model
-    # while a larger one that already ran is allowed through.
-    if role == "text" and device == "hybrid" and (peak is None or int(peak[1]) <= 0):
-        return commit, 0
-    return commit, vram
+    """What a start is allowed to insist on. The same ask the menu judges."""
+    return placement_ask(weight, device, total_vram, peak, role=role, model_id=model_id)
 
 
-def load_ask(weight: int, device: str, total_vram: int, peak: tuple[int, int] | None) -> tuple[int, int]:
-    """Commit and card memory a start is allowed to insist on.
-
-    A saved card mark of zero is the old blind reading, not a measurement.
-    The commit mark still counts. Inventing a full-card demand from that
-    zero keeps a model that has already run from starting again.
-    """
-    if peak is not None and int(peak[1]) <= 0:
-        return max(0, int(peak[0])), 0
-    return ask_for(weight, device, total_vram, peak)
+def load_ask(
+    weight: int,
+    device: str,
+    total_vram: int,
+    peak: tuple[int, int] | None,
+    *,
+    role: str = "",
+    model_id: str = "",
+) -> tuple[int, int]:
+    """Commit and card memory a start is allowed to insist on."""
+    return placement_ask(weight, device, total_vram, peak, role=role, model_id=model_id)
 
 
 def room_low(free_commit: int, free_vram: int, total_vram: int) -> bool:
@@ -271,10 +361,10 @@ def gate_plan(
     stopped: list[str] = []
 
     def ok() -> bool:
-        # A model that is already serving needs the commit floor. The card
-        # floor is for a start. This model may be what is sitting on the card.
+        # Already serving. The next question does not load it again, so the
+        # leftover floor is not a reason to refuse it or to stop someone else.
         if already_up:
-            return free_commit >= LOW_COMMIT
+            return True
         return fits(free_commit, free_vram, ask_commit, ask_vram, room.total_vram, strict=False)
 
     while not ok():
@@ -565,7 +655,9 @@ def _live_seat(role: str, room: Room) -> Seat:
     device = choice[1] if choice else "cpu"
     weight = choice[2] if choice else 0
     recorded = peak_of(role, model_id, device) if model_id else None
-    ask_commit, ask_vram = ask_for(weight, device, room.total_vram, recorded)
+    ask_commit, ask_vram = ask_for(
+        weight, device, room.total_vram, recorded, role=role, model_id=model_id,
+    )
     with _guard:
         working = role in _working
         booting = role in _booting
@@ -630,8 +722,8 @@ def _pid(role: str) -> int:
 def acquire(role: str, *, already_up: bool) -> None:
     """Stop waiting models until this one fits. Refuse when it still does not.
 
-    A model that is already up only needs the floor back. A model that is
-    about to start needs its high-water mark, with the floor left over.
+    A model that is already up is already the memory. A model that is about
+    to start needs its high-water mark, with the floor left over.
     """
     if role == "image" and _choice(role) and _choice(role)[3] == "none":
         return
@@ -645,7 +737,9 @@ def acquire(role: str, *, already_up: bool) -> None:
         if choice is None or choice[3] == "none":
             return
         recorded = peak_of(role, choice[0], choice[1])
-        ask_commit, ask_vram = start_ask(role, choice[2], choice[1], room.total_vram, recorded)
+        ask_commit, ask_vram = start_ask(
+            role, choice[2], choice[1], room.total_vram, recorded, choice[0],
+        )
         seats = [_live_seat(item, room) for item in RESIDENTS]
         victims, ok = gate_plan(seats, role, ask_commit, ask_vram, room, already_up=already_up)
         if ok:
@@ -670,7 +764,9 @@ def acquire(role: str, *, already_up: bool) -> None:
     if choice is None:
         return
     recorded = peak_of(role, choice[0], choice[1])
-    ask_commit, ask_vram = start_ask(role, choice[2], choice[1], room.total_vram, recorded)
+    ask_commit, ask_vram = start_ask(
+        role, choice[2], choice[1], room.total_vram, recorded, choice[0],
+    )
     seats = [_live_seat(item, room) for item in RESIDENTS]
     _victims, ok = gate_plan(seats, role, ask_commit, ask_vram, room, already_up=already_up)
     if not ok:
@@ -910,7 +1006,9 @@ def _measure_watch() -> dict | None:
             continue
         our_commit += _process_commit(_pid(role))
         recorded = peak_of(role, choice[0], choice[1])
-        _commit, vram = ask_for(choice[2], choice[1], room.total_vram, recorded)
+        _commit, vram = ask_for(
+            choice[2], choice[1], room.total_vram, recorded, role=role, model_id=choice[0],
+        )
         our_vram += vram
     used_commit = max(0, room.total_commit - room.free_commit)
     used_vram = max(0, room.total_vram - room.free_vram)

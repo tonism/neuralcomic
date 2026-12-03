@@ -171,14 +171,14 @@ STYLE_SYSTEM = """You set the styles for a comic the player is about to start.
 The player has named a world. Write only the fields you are asked for.
 Reply with one JSON object and no other text.
 
-writing_style is for the story model: sentence shape, what the prose notices, and what it refuses, in one short line. It is not a plot.
-art_style is for the drawing model: medium, palette, lighting, era, and lens, in one short line. It describes how the page is drawn, not what happens.
-narration_style is for the voice: pace, closeness, and breath, in one short line. It is not a second writing style.
-music_style is for the music model: concrete instruments and a mood, in one short line. No vocals. It is not a story.
+writing_style is for the story model. One short line of how every sentence is written: how long the sentences are, which details they stay on, and the kind of prose this game keeps.
+art_style is for the drawing model. One short line of how the page is made: medium, palette, light, and lens.
+narration_style is for the voice. One short line of the speaker for this whole game: pitch, age, texture, pace, closeness, and breath.
+music_style is for the music model. One short line of two or three instruments and one mood, a loop that can sit under many scenes.
 music_bpm is one integer from 72 to 140, the tempo of this whole game.
 
-The lines must not repeat each other. Commit to the theme. If it names a style, a year, or a specific world, every line must match it.
-Do not leave a field blank or as a placeholder.
+Each line belongs to its own craft. Commit to the theme. If it names a style, a year, or a specific world, every line matches it.
+Every field is filled.
 """
 
 OPENING_SYSTEM = SYSTEM + """
@@ -884,7 +884,7 @@ def next_messages(session: dict[str, Any], action: str) -> list[dict[str, str]]:
     music = bible.get("music_style") or bible.get("music_theme") or "none yet"
     narration_line = f"NARRATION: {narration}\n" if narration else ""
     voice_note = (
-        " The narration line is for the voice. Do not turn it into a second prose style."
+        " Prose follows the WRITING line. The narration line is the speaker."
         if narration
         else ""
     )

@@ -32,7 +32,7 @@ class PlacementTests(unittest.TestCase):
 
     def test_moe_hybrid_fits_when_ram_is_free(self):
         ok, _reason = runtime_models.placement(
-            "moe", 20 * GB, "hybrid", 4 * GB, 20 * GB, present=True
+            "moe", 20 * GB, "hybrid", 4 * GB, 22 * GB, present=True
         )
         self.assertTrue(ok)
 
@@ -91,7 +91,7 @@ class PlacementTests(unittest.TestCase):
             "voice", 114_000_000, "gpu", 4 * GB, 20 * GB, present=True, cpu_only=True
         )
         self.assertFalse(ok)
-        self.assertIn("CPU", reason)
+        self.assertIn("RAM", reason)
 
     def test_hybrid_and_cpu_split_a_big_model_differently(self):
         weight = 20 * GB
@@ -136,6 +136,16 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(image["ram_bytes"], weight - room)
         self.assertEqual(cpu["gpu_bytes"], 0)
         self.assertEqual(cpu["ram_bytes"], weight)
+
+    def test_a_file_larger_than_free_commit_needs_more_ram(self):
+        weight = 21_500_000_000
+        free_commit = 16_600_000_000
+        info = runtime_models.describe("music", weight, "cpu", 19 * GB, free_commit, present=True)
+        self.assertFalse(info["fits"])
+        self.assertEqual(info["reason"], "Needs more RAM")
+        self.assertEqual(info["ram_bytes"], weight)
+        clear = runtime_models.describe("music", weight, "cpu", 19 * GB, weight + runtime_models._ram_floor(), present=True)
+        self.assertTrue(clear["fits"])
 
     def test_image_stack_does_not_fit_entirely_on_a_6gb_card(self):
         ok, _reason = runtime_models.placement(
@@ -430,8 +440,14 @@ class SelectionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             runtime_models._root_override = Path(folder)
-            with self.assertRaises(ValueError):
-                runtime_models.select("text", "qwen36-35b", "gpu")
+            previous = runtime_models._SAMPLE_BUDGET
+            runtime_models._SAMPLE_BUDGET = (4 * GB, 4 * GB, 8 * GB, 8 * GB)
+            try:
+                with patch.object(runtime_models, "_commit_room", return_value=8 * GB):
+                    with self.assertRaises(ValueError):
+                        runtime_models.select("text", "qwen36-35b", "gpu")
+            finally:
+                runtime_models._SAMPLE_BUDGET = previous
             self.assertFalse((Path(folder) / "runtime-models.json").exists())
 
 

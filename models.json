@@ -80,7 +80,13 @@
     {
       "source": "hf",
       "target": "ResembleAI/chatterbox-turbo@749d1c1a46eb10492095d68fbcf55691ccf137cd",
-      "comment": "Slow, with detailed emphases"
+      "comment": "Slow, natural, and even"
+    },
+    {
+      "source": "hf",
+      "target": "openbmb/VoxCPM2@7936080b41163874f38610f46f438e2c0757f9fd",
+      "name": "VoxCPM2",
+      "comment": "Very slow, follows the narration style"
     },
     {
       "source": "none",

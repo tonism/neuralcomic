@@ -20,6 +20,7 @@ a = Analysis(
         ("THIRD_PARTY_NOTICES.txt", "."),
         ("LICENSE", "."),
         ("tools/chatterbox_run.py", "tools"),
+        ("tools/vox_run.py", "tools"),
         ("tools/ace_step_run.py", "tools"),
         ("tools/narrator.wav", "tools"),
     ],

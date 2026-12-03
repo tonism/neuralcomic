@@ -138,6 +138,81 @@ def chatterbox_args(
     return args
 
 
+def vox_script() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS")) / "tools" / "vox_run.py"
+    return config.ROOT / "tools" / "vox_run.py"
+
+
+def _synthesize_vox(
+    text: str,
+    output: Path,
+    device: str,
+    sample: Path | None = None,
+    sample_text: str = "",
+) -> None:
+    choice = runtime_models.active("voice")
+    python = config.VENDOR / "python" / "python.exe"
+    script = vox_script()
+    model = choice.paths[0].parent
+    if not python.is_file() or not script.is_file():
+        raise RuntimeError("the VoxCPM2 voice tool is not on this PC")
+    if not (model / "model.safetensors").is_file():
+        raise RuntimeError("VoxCPM2 is not on this PC")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    text_file = output.with_name(output.name + ".txt")
+    transcript_file = output.with_name(output.name + ".sample.txt")
+    partial = output.with_name(output.name + ".part.wav")
+    text_file.write_text(text, encoding="utf-8")
+    partial.unlink(missing_ok=True)
+    watch = timings.ReadyWatch("weights ready")
+    try:
+        args = [
+            str(python),
+            str(script),
+            "--model",
+            str(model),
+            "--device",
+            chatterbox_torch_device(device),
+            "--text",
+            str(text_file),
+            "--output",
+            str(partial),
+        ]
+        if sample is not None:
+            if not sample.is_file():
+                raise RuntimeError("this game's narrator recording is missing")
+            args.extend(["--prompt", str(sample)])
+            if sample_text.strip():
+                transcript_file.write_text(sample_text, encoding="utf-8")
+                args.extend(["--prompt-text", str(transcript_file)])
+        try:
+            voice_env = None
+            if device == "cpu":
+                voice_env = dict(os.environ)
+                voice_env["CUDA_VISIBLE_DEVICES"] = ""
+            completed = proc.run(
+                args,
+                timeout=600,
+                cwd=str(python.parent),
+                env=voice_env,
+                on_output=watch.on_output,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("narration took too long") from exc
+        if proc.cancelled() or completed.returncode != 0 or not audio_ready(partial):
+            tail = (completed.stderr or completed.stdout or "")[-1500:]
+            if proc.cancelled():
+                raise RuntimeError("cancelled")
+            raise RuntimeError(f"narration failed:\n{tail}")
+        partial.replace(output)
+        watch.finish("voice", choice.id, device)
+    finally:
+        text_file.unlink(missing_ok=True)
+        transcript_file.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
+
+
 def _synthesize_chatterbox(text: str, output: Path, device: str) -> None:
     choice = runtime_models.active("voice")
     python = config.VENDOR / "python" / "python.exe"
@@ -339,7 +414,24 @@ def _synthesize_espeak(text: str, output: Path) -> None:
         partial.unlink(missing_ok=True)
 
 
-def synthesize(text: str, output: Path) -> None:
+def delivery_line(text: str, style: str) -> str:
+    """The page, with a Vox delivery note in front when the game has one.
+
+    The parentheses are Vox's style control. They are not part of the sentence.
+    """
+    note = " ".join(style.replace("(", " ").replace(")", " ").split()).strip()
+    if not note:
+        return text
+    return f"({note}){text.lstrip()}"
+
+
+def synthesize(
+    text: str,
+    output: Path,
+    style: str = "",
+    sample: Path | None = None,
+    sample_text: str = "",
+) -> None:
     from neuralcomic import residency
 
     residency.acquire("voice", already_up=False)
@@ -347,11 +439,18 @@ def synthesize(text: str, output: Path) -> None:
     if choice.engine == "none":
         return
     with residency.using("voice"):
-        _speak(choice, text, output)
+        _speak(choice, text, output, style, sample, sample_text)
         return
 
 
-def _speak(choice, text: str, output: Path) -> None:
+def _speak(
+    choice,
+    text: str,
+    output: Path,
+    style: str = "",
+    sample: Path | None = None,
+    sample_text: str = "",
+) -> None:
     if choice.engine == "espeak":
         _synthesize_espeak(text, output)
         return
@@ -360,6 +459,15 @@ def _speak(choice, text: str, output: Path) -> None:
         return
     if choice.engine == "chatterbox":
         _synthesize_chatterbox(text, output, runtime_models.active_device("voice"))
+        return
+    if choice.engine == "voxcpm2":
+        _synthesize_vox(
+            delivery_line(text, style) if sample is None else text,
+            output,
+            runtime_models.active_device("voice"),
+            sample,
+            sample_text,
+        )
         return
     if choice.engine == "supertonic":
         _synthesize_supertonic(text, output)

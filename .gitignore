@@ -13,3 +13,4 @@ runtime-models.json
 .cursor/
 *.zippp
 lab/
+checkpoints/

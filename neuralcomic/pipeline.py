@@ -17,6 +17,7 @@ import logging
 import secrets
 import threading
 import time
+from pathlib import Path
 
 from neuralcomic import config, director, residency, runtime_models, session_store, timings
 from neuralcomic.engines import image as image_engine
@@ -985,6 +986,66 @@ def _player_cancelled(exc: BaseException) -> bool:
     return isinstance(exc, PipelineCancelled) or str(exc) == "cancelled"
 
 
+# The first narration can be a whole page. Later scenes only need a short
+# piece of that voice. Twelve seconds is the length the shared sample used.
+NARRATOR_SAMPLE_SECONDS = 12
+
+
+def _game_narrator(session: dict) -> tuple[Path, Path]:
+    root = session_store.directory(session["id"])
+    return root / "narrator.wav", root / "narrator.txt"
+
+
+def _wav_seconds(path: Path) -> float:
+    import wave
+
+    with wave.open(str(path), "rb") as handle:
+        rate = handle.getframerate() or 1
+        return handle.getnframes() / rate
+
+
+def _clip_wav(source: Path, dest: Path, seconds: float) -> None:
+    import wave
+
+    with wave.open(str(source), "rb") as handle:
+        rate = handle.getframerate() or 1
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        take = min(handle.getnframes(), int(seconds * rate))
+        frames = handle.readframes(take)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(dest), "wb") as handle:
+        handle.setnchannels(channels)
+        handle.setsampwidth(width)
+        handle.setframerate(rate)
+        handle.writeframes(frames)
+
+
+def _stored_narrator(session: dict) -> tuple[Path, str] | None:
+    wav, _text_path = _game_narrator(session)
+    if not speech_engine.audio_ready(wav):
+        return None
+    if _wav_seconds(wav) > NARRATOR_SAMPLE_SECONDS + 0.05:
+        _clip_wav(wav, wav, NARRATOR_SAMPLE_SECONDS)
+    return wav, ""
+
+
+def _heard_narrator(session: dict) -> tuple[Path, str] | None:
+    """A narration this game already played, when the saved voice clip is gone."""
+    root = session_store.directory(session["id"])
+    for index, scene in enumerate(session.get("scenes") or []):
+        prose = str(scene.get("prose") or "").strip()
+        wav = root / f"s{index}" / "p0.wav"
+        if prose and speech_engine.audio_ready(wav):
+            return wav, prose
+    return None
+
+
+def _remember_narrator(session: dict, wav: Path, prose: str) -> None:
+    dest, _text_path = _game_narrator(session)
+    _clip_wav(wav, dest, NARRATOR_SAMPLE_SECONDS)
+
+
 def _render(session: dict, scene_index: int, progress, *, start_clock: bool = False) -> None:
     residency.set_phase("draw")
     scene = session["scenes"][scene_index]
@@ -1170,7 +1231,31 @@ def _render(session: dict, scene_index: int, progress, *, start_clock: bool = Fa
         if speech_engine.audio_ready(audio_path):
             return {"audio": relative_audio}
         _raise_if_cancelled()
-        speech_engine.synthesize(scene["prose"], audio_path)
+        style = str(bible.get("narration_style") or "")
+        sample = None
+        sample_text = ""
+        invented = False
+        if runtime_models.active("voice").engine == "voxcpm2":
+            carried = _stored_narrator(session)
+            if carried is None:
+                heard = _heard_narrator(session)
+                if heard is None:
+                    invented = True
+                else:
+                    _remember_narrator(session, heard[0], heard[1])
+                    carried = _stored_narrator(session)
+            if carried is not None:
+                sample, sample_text = carried
+                style = ""
+        speech_engine.synthesize(
+            scene["prose"],
+            audio_path,
+            style=style,
+            sample=sample,
+            sample_text=sample_text,
+        )
+        if invented:
+            _remember_narrator(session, audio_path, scene["prose"])
         return {"audio": relative_audio, "narration": scene["prose"]}
 
     def score() -> dict:

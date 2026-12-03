@@ -477,11 +477,11 @@ class MachineTests(unittest.TestCase):
         self.assertFalse(config.webview2_version_ok("0.0.0.0"))
         self.assertTrue(config.webview2_version_ok("131.0.2903.48"))
 
-    def test_build_5_is_release_1_5_0(self):
+    def test_build_6_is_release_1_6_0(self):
         from neuralcomic import __build__, __version__
 
-        self.assertEqual(__build__, 5)
-        self.assertEqual(__version__, "1.5.0")
+        self.assertEqual(__build__, 6)
+        self.assertEqual(__version__, "1.6.0")
 
 
 class InstantVoiceTests(unittest.TestCase):
@@ -494,6 +494,56 @@ class InstantVoiceTests(unittest.TestCase):
                  patch("neuralcomic.engines.speech.config.espeak_dir", return_value=None):
                 with self.assertRaisesRegex(RuntimeError, "not installed"):
                     _synthesize_espeak("Hello.", output)
+
+    def test_a_narration_line_becomes_vox_delivery_note(self):
+        from neuralcomic.engines.speech import delivery_line
+
+        self.assertEqual(
+            delivery_line("The road is empty.", "close and whispering"),
+            "(close and whispering)The road is empty.",
+        )
+        self.assertEqual(delivery_line("The road is empty.", "  "), "The road is empty.")
+        self.assertEqual(
+            delivery_line("The road is empty.", "(close)"),
+            "(close)The road is empty.",
+        )
+
+    def test_a_game_keeps_the_first_narration_and_reuses_an_old_one(self):
+        import wave
+        from unittest.mock import patch
+
+        from neuralcomic import pipeline
+
+        def write_wav(path: Path, seconds: float) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(path), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(16000)
+                handle.writeframes(b"\x00\x00" * int(16000 * seconds))
+
+        def seconds(path: Path) -> float:
+            with wave.open(str(path), "rb") as handle:
+                return handle.getnframes() / handle.getframerate()
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            session = {
+                "id": "a" * 32,
+                "scenes": [{"prose": "The road is empty."}, {"prose": "The door was shut."}],
+            }
+            with patch("neuralcomic.pipeline.session_store.directory", return_value=root):
+                self.assertIsNone(pipeline._stored_narrator(session))
+                self.assertIsNone(pipeline._heard_narrator(session))
+                write_wav(root / "s0" / "p0.wav", 20)
+                heard = pipeline._heard_narrator(session)
+                self.assertEqual(heard[1], "The road is empty.")
+                pipeline._remember_narrator(session, heard[0], heard[1])
+                stored = pipeline._stored_narrator(session)
+                self.assertEqual(stored[0], root / "narrator.wav")
+                self.assertEqual(stored[1], "")
+                self.assertAlmostEqual(seconds(root / "narrator.wav"), 12, delta=0.05)
+                self.assertAlmostEqual(seconds(root / "s0" / "p0.wav"), 20, delta=0.05)
 
 
 class ImagePlacementTests(unittest.TestCase):

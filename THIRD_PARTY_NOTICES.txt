@@ -58,6 +58,11 @@ Each weight keeps the license of its publisher.
   Downloaded when a player chooses it, and spoken by the separate Python
   described above. The voice it copies is a short Supertonic M5 recording
   shipped with the game, tools\narrator.wav.
+- VoxCPM2 (Apache-2.0) — https://github.com/OpenBMB/VoxCPM
+  Weights from https://huggingface.co/openbmb/VoxCPM2
+  Downloaded when a player chooses it. The voxcpm package is installed
+  into the same voice Python, without replacing that Python's torch.
+  It copies the same Supertonic M5 recording.
 - Story and page models are the other entries in models.json. They are
   fetched from Hugging Face at the revision named there. The files stay
   under vendor\models.

@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from neuralcomic import config, timings
+from neuralcomic.residency import LOW_VRAM as VRAM_HEADROOM
 from neuralcomic.engines.proc import hidden_kwargs
 from neuralcomic.models import CatalogModel, DownloadCancelled, planned_download_bytes
 
@@ -29,29 +30,15 @@ _scene_pin: contextvars.ContextVar[dict | None] = contextvars.ContextVar("neural
 DEVICES = ("gpu", "hybrid", "cpu")
 # Page, narration, and music can open with the scene or catch up. Story cannot.
 HOLDS = ("image", "voice", "music")
-DEVICE_LABELS = {"gpu": "GPU", "hybrid": "MIXED", "cpu": "CPU"}
-# Room left free on the card so a file that fills it exactly is not offered.
-VRAM_HEADROOM = 1_200_000_000
+DEVICE_LABELS = {"gpu": "GPU", "hybrid": "MIXED", "cpu": "RAM"}
 _root_override: Path | None = None
 
 
-def shown_bytes(weight: int, device: str, free_vram: int) -> tuple[int, int]:
-    """Card and memory for one file.
+def _ram_floor() -> int:
+    """The commit the loader keeps free after a model is in system memory."""
+    from neuralcomic.residency import LOW_COMMIT
 
-    The file size is the only size we know, for a model we ship or one a
-    player adds later. GPU keeps the file on the card. CPU keeps it in
-    memory. Both keeps what fits on the card after a little headroom, and
-    the rest of the file in memory.
-    """
-    if weight <= 0 or device not in DEVICES:
-        return 0, 0
-    if device == "gpu":
-        return weight, 0
-    if device == "cpu":
-        return 0, weight
-    room = max(0, free_vram - VRAM_HEADROOM)
-    gpu = min(weight, room)
-    return gpu, weight - gpu
+    return LOW_COMMIT
 
 
 def describe(
@@ -65,6 +52,10 @@ def describe(
     cpu_only: bool = False,
     builtin: bool = False,
     splits: bool = True,
+    peak: tuple[int, int] | None = None,
+    role: str = "",
+    model_id: str = "",
+    total_vram: int = 0,
 ) -> dict:
     if device not in DEVICES:
         return {"ok": False, "fits": False, "supported": False, "reason": "Unknown placement", "gpu_bytes": 0, "ram_bytes": 0}
@@ -73,7 +64,7 @@ def describe(
             "ok": False,
             "fits": False,
             "supported": False,
-            "reason": "This runs on the GPU or the CPU",
+            "reason": "This runs on the GPU or in RAM",
             "gpu_bytes": 0,
             "ram_bytes": 0,
         }
@@ -83,26 +74,21 @@ def describe(
             "ok": cpu or not cpu_only,
             "fits": cpu or not cpu_only,
             "supported": cpu or not cpu_only,
-            "reason": "" if cpu or not cpu_only else "This only runs on the CPU",
+            "reason": "" if cpu or not cpu_only else "This only runs in RAM",
             "gpu_bytes": 0,
             "ram_bytes": 0,
         }
-    if weight <= 0:
+    if weight <= 0 and peak is None and not known_working_set(role, model_id):
         # The size is not known yet, or the file is not here. That is not a
         # memory failure, so the player can still ask for the download.
         return {"ok": False, "fits": True, "supported": True, "reason": "Not on this PC", "gpu_bytes": 0, "ram_bytes": 0}
-    gpu, ram = shown_bytes(weight, device, free_vram)
-    fits = True
-    reason = ""
-    if device == "gpu" and free_vram < weight + VRAM_HEADROOM:
-        fits = False
-        reason = "Needs more GPU memory"
-    elif device == "hybrid" and free_vram < VRAM_HEADROOM:
-        fits = False
-        reason = "Needs a little free GPU memory"
-    elif ram and free_ram < ram:
-        fits = False
-        reason = "Needs more system RAM"
+    from neuralcomic import residency
+
+    verdict = residency.judge(
+        weight, device, free_ram, free_vram, total_vram, peak, role=role, model_id=model_id,
+    )
+    fits = verdict["fits"]
+    reason = verdict["reason"]
     if fits and not present:
         reason = "Not on this PC"
     return {
@@ -110,9 +96,15 @@ def describe(
         "fits": fits,
         "supported": True,
         "reason": reason,
-        "gpu_bytes": gpu,
-        "ram_bytes": ram,
+        "gpu_bytes": verdict["gpu_bytes"],
+        "ram_bytes": verdict["ram_bytes"],
     }
+
+
+def known_working_set(role: str, model_id: str) -> int:
+    from neuralcomic.residency import known_working_set as shipped
+
+    return shipped(role, model_id)
 
 
 def placement(
@@ -126,10 +118,15 @@ def placement(
     cpu_only: bool = False,
     builtin: bool = False,
     splits: bool = True,
+    peak: tuple[int, int] | None = None,
+    role: str = "",
+    model_id: str = "",
+    total_vram: int = 0,
 ) -> tuple[bool, str]:
     item = describe(
         kind, weight, device, free_vram, free_ram,
         present=present, cpu_only=cpu_only, builtin=builtin, splits=splits,
+        peak=peak, role=role, model_id=model_id, total_vram=total_vram,
     )
     return bool(item["ok"]), str(item["reason"])
 
@@ -657,7 +654,7 @@ foreach ($name in 'llama-server','sd-server','sd-cli','sd','ace-lm','ace-synth')
   }
 }
 Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
-  Where-Object { $_.CommandLine -like '*chatterbox_run.py*' -or $_.CommandLine -like '*ace_step_run.py*' } |
+  Where-Object { $_.CommandLine -like '*chatterbox_run.py*' -or $_.CommandLine -like '*vox_run.py*' -or $_.CommandLine -like '*ace_step_run.py*' } |
   ForEach-Object {
     $held += [int64]$_.WorkingSetSize
     $ids += $_.ProcessId
@@ -1183,6 +1180,18 @@ def memory_picture() -> dict[str, dict[str, int | str]]:
     return {"vram": side("vram"), "ram": side("ram")}
 
 
+def _commit_room() -> int:
+    """Commit a new model can still take, including memory this game already holds."""
+    from neuralcomic import residency
+
+    room = residency.read_room()
+    if room is None:
+        return _UNMEASURED_ROOM
+    watch = residency.watch_sample() or {}
+    ours = max(0, int(watch.get("our_commit") or 0))
+    return max(0, room.free_commit) + ours
+
+
 def budget_memory() -> tuple[int, int, int, int]:
     """The same four numbers, with a scene in progress keeping the quiet reading."""
     global _QUIET
@@ -1258,6 +1267,10 @@ def program_missing(option) -> bool:
         return voice_needed(option.engine)
     if option.engine == "chatterbox":
         return not chatterbox_tool_ready()
+    if option.engine == "voxcpm2":
+        from neuralcomic.vox_setup import tool_ready
+
+        return not tool_ready(config.VENDOR)
     if option.engine != "acestep":
         return False
     from neuralcomic.engines.music import ace_cpp_ready, ace_kind
@@ -1326,7 +1339,9 @@ def snapshot() -> dict:
     else:
         vram_next = ram_next = 0
     room_vram = vram_next if ready else _UNMEASURED_ROOM
-    room_ram = ram_next if ready else _UNMEASURED_ROOM
+    # Physical RAM still has room after the file. The loader is refused on
+    # commit, which is the smaller number, so the menu uses that.
+    room_ram = _commit_room() if ready else _UNMEASURED_ROOM
     chosen = _saved()
     watch = residency.watch_sample()
     card = int((watch or {}).get("total_vram") or 0)
@@ -1337,6 +1352,7 @@ def snapshot() -> dict:
             devices = []
             device_ids = ("cpu",) if option.engine == "none" else DEVICES
             for device in device_ids:
+                recorded = residency.peak_of(role, option.id, device)
                 info = describe(
                     option.kind,
                     option.weight,
@@ -1347,6 +1363,10 @@ def snapshot() -> dict:
                     cpu_only=option.cpu_only,
                     builtin=option.builtin,
                     splits=option.splits,
+                    peak=recorded,
+                    role=role,
+                    model_id=option.id,
+                    total_vram=card,
                 )
                 if info["fits"] and not option.present:
                     info["reason"] = option.absent_reason()
@@ -1356,8 +1376,10 @@ def snapshot() -> dict:
                 need_commit, need_vram = residency.ask_for(
                     option.weight,
                     device,
-                    card,
-                    residency.shown_peak(role, residency.peak_of(role, option.id, device)),
+                    card or room_vram,
+                    recorded,
+                    role=role,
+                    model_id=option.id,
                 )
                 devices.append(
                     {
@@ -1463,10 +1485,15 @@ def require_choice(role: str, model_id: str, device: str) -> None:
     if role not in _defaults() or model_id not in options or device not in DEVICES:
         raise ValueError("That model is not in the list.")
     option = options[model_id]
+    from neuralcomic import residency
+
     if _SAMPLE_BUDGET is not None:
-        _vram, vram_next, _ram, ram_next = _SAMPLE_BUDGET
+        _vram, vram_next, _ram, _ram_next = _SAMPLE_BUDGET
+        free_ram = _commit_room()
     else:
-        _vram, vram_next, _ram, ram_next = budget_memory()
+        _vram, vram_next, _ram, free_ram = budget_memory()
+    watch = residency.watch_sample()
+    card = int((watch or {}).get("total_vram") or 0)
     if option.builtin and not option.cpu_only:
         ok, reason = True, ""
     else:
@@ -1475,11 +1502,15 @@ def require_choice(role: str, model_id: str, device: str) -> None:
             option.weight,
             device,
             vram_next,
-            ram_next,
+            free_ram,
             present=option.present,
             cpu_only=option.cpu_only,
             builtin=option.builtin,
             splits=option.splits,
+            peak=residency.peak_of(role, option.id, device),
+            role=role,
+            model_id=option.id,
+            total_vram=card,
         )
     if option.present and program_missing(option):
         raise ValueError(program_reason(option))
@@ -1553,6 +1584,11 @@ def _install_program(option, progress, should_stop=None) -> None:
         return
     if option.engine == "chatterbox":
         from neuralcomic.chatterbox_setup import install_runtime
+
+        install_runtime(config.VENDOR, on_progress=progress, should_stop=should_stop)
+        return
+    if option.engine == "voxcpm2":
+        from neuralcomic.vox_setup import install_runtime
 
         install_runtime(config.VENDOR, on_progress=progress, should_stop=should_stop)
         return

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Neural Comic</title>
-  <link rel="stylesheet" href="/static/app.css?v=122">
+  <link rel="stylesheet" href="/static/app.css?v=123">
 </head>
 <body>
   <div id="compact" class="compact" aria-hidden="true">
@@ -181,12 +181,19 @@
   <section id="stage" class="screen">
     <aside id="sidebar">
       <div>
-        <p class="kicker" id="theme-label"></p>
+        <div class="theme-head">
+          <p class="kicker" id="theme-label"></p>
+          <button type="button" id="theme-instruct" class="icon-button" aria-haspopup="dialog" aria-controls="instruct-modal" aria-label="Styles" title="Styles">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M5 7h14M5 12h14M5 17h10"/>
+            </svg>
+          </button>
+        </div>
         <p id="theme-style" class="theme-look" hidden></p>
         <p class="scene-no" id="scene-no"></p>
       </div>
       <div class="state-block">
-        <h2>World state</h2>
+        <h2>Known facts</h2>
         <ul id="state-list"></ul>
       </div>
       <div class="side-actions">
@@ -250,6 +257,13 @@
       </div>
     </div>
   </div>
+  <dialog id="instruct-modal" class="style-modal" aria-labelledby="instruct-title">
+    <form>
+      <h2 id="instruct-title">Styles</h2>
+      <div id="instruct-lines" class="instruct-lines"></div>
+      <button type="submit" class="style-done">Done</button>
+    </form>
+  </dialog>
   <dialog id="style-modal" class="style-modal" aria-labelledby="style-modal-title">
     <form>
       <h2 id="style-modal-title">Styles</h2>
@@ -269,6 +283,6 @@
       <button type="submit" class="style-done">Done</button>
     </form>
   </dialog>
-  <script src="/static/app.js?v=171"></script>
+  <script src="/static/app.js?v=173"></script>
 </body>
 </html>

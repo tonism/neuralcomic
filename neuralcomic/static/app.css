@@ -98,6 +98,32 @@ h2 {
   color: var(--muted);
 }
 
+.theme-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+}
+
+.theme-head .kicker {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+#theme-instruct {
+  flex: none;
+  width: calc(0.72rem * 1.35);
+  height: calc(0.72rem * 1.35);
+  color: var(--muted);
+}
+
+#theme-instruct svg {
+  width: 13px;
+  height: 13px;
+}
+
+#theme-instruct:hover { color: var(--ink); }
+
 .lede {
   color: var(--muted);
   font-size: 1.2rem;
@@ -473,6 +499,32 @@ button:disabled { opacity: 0.35; cursor: default; }
   color: var(--bg);
   border: none;
   padding: 0.55rem 0.9rem;
+}
+
+.style-modal .instruct-lines p {
+  margin-top: 0.95rem;
+  font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  font-size: 1rem;
+  line-height: 1.4;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--ink);
+}
+
+.style-modal .instruct-lines span {
+  display: block;
+  margin-bottom: 0.12rem;
+  font-family: "Segoe UI", sans-serif;
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.style-modal .instruct-lines .theme-wait {
+  font-family: "Segoe UI", sans-serif;
+  font-size: 0.95rem;
+  color: var(--muted);
 }
 
 .health { color: var(--danger); white-space: pre-wrap; }

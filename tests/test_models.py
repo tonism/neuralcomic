@@ -76,6 +76,7 @@ class ModelConfigTests(unittest.TestCase):
         self.assertEqual(titles["z-image-turbo"], "Z-Image Turbo Q4_K")
         self.assertEqual(titles["supertonic"], "Supertonic 3")
         self.assertEqual(titles["chatterbox"], "Chatterbox Turbo")
+        self.assertEqual(titles["voxcpm2"], "VoxCPM2")
         self.assertEqual(titles["espeak"], "eSpeak NG")
         espeak = next(item for item in config.library.catalog() if item.id == "espeak")
         self.assertFalse(espeak.builtin)
@@ -117,6 +118,7 @@ class ModelConfigTests(unittest.TestCase):
                 "espeak",
                 "supertonic",
                 "chatterbox",
+                "voxcpm2",
                 "none",
                 "ace-step-q4",
                 "ace-step",
@@ -168,7 +170,13 @@ class ModelConfigTests(unittest.TestCase):
         self.assertEqual(tags["z-image-turbo"], "Sharp, detailed pages")
         self.assertEqual(tags["supertonic"], "Fast, with the occasional wrong emphasis")
         self.assertEqual(tags["espeak"], "Instant, and robotic")
-        self.assertEqual(tags["chatterbox"], "Slow, with detailed emphases")
+        self.assertEqual(tags["chatterbox"], "Slow, natural, and even")
+        self.assertEqual(tags["voxcpm2"], "Very slow, follows the narration style")
+        vox = next(item for item in config.library.catalog() if item.id == "voxcpm2")
+        self.assertEqual(vox.title, "VoxCPM2")
+        self.assertEqual(vox.engine, "voxcpm2")
+        self.assertIn("model.safetensors", [path.name for path in vox.paths])
+        self.assertTrue(all(path.parent.name == "VoxCPM2" for path in vox.paths))
         smaller = next(item for item in config.library.catalog() if item.id == "ace-step-q4")
         self.assertEqual(smaller.engine, "acestep")
         self.assertEqual(smaller.name, "ACE-Step 1.5 Q4")
@@ -673,11 +681,15 @@ class ModelConfigTests(unittest.TestCase):
             story.write_bytes(b"GGUF-local")
             partial = story.with_name(story.name + ".part")
             partial.write_bytes(b"partial")
+            pieces = story.with_name(story.name + ".parts")
+            pieces.mkdir()
+            (pieces / "00000").write_bytes(b"partial")
             entry = library.default("text")
             self.assertTrue(entry.removable_files())
             library.delete_entry(entry)
             self.assertFalse(story.exists())
             self.assertFalse(partial.exists())
+            self.assertFalse(pieces.exists())
             self.assertFalse(library.default("text").present)
             with self.assertRaises(ValueError):
                 library.delete_entry(library.default("text"))
@@ -810,6 +822,121 @@ class ModelConfigTests(unittest.TestCase):
             self.assertTrue(partial.is_file())
             self.assertGreater(partial.stat().st_size, 0)
             self.assertLess(partial.stat().st_size, len(body))
+
+    def test_a_large_download_fetches_several_ranges(self):
+        from neuralcomic import models
+
+        body = b"GGUF" + (b"x" * 28)
+        seen: list[str | None] = []
+        gate = threading.Lock()
+
+        def send(request):
+            with gate:
+                header = request.headers.get("range")
+                seen.append(header)
+                if header is None:
+                    return httpx.Response(
+                        200,
+                        content=b"",
+                        headers={"content-length": str(len(body)), "accept-ranges": "bytes"},
+                    )
+                start_text, end_text = header.split("=", 1)[1].split("-", 1)
+                start, end = int(start_text), int(end_text)
+                chunk = body[start:end + 1]
+                return httpx.Response(
+                    206,
+                    content=chunk,
+                    headers={
+                        "content-range": f"bytes {start}-{end}/{len(body)}",
+                        "content-length": str(len(chunk)),
+                    },
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "model.gguf"
+            with patch.object(models, "_PARALLEL_MIN", len(body)), \
+                 patch.object(models, "_PARALLEL_PIECE", 8), \
+                 patch.object(models, "_PARALLEL_WORKERS", 4), \
+                 httpx.Client(transport=httpx.MockTransport(send)) as client:
+                download_file("https://huggingface.co/owner/name/resolve/main/model.gguf", dest, client=client)
+            self.assertEqual(dest.read_bytes(), body)
+            self.assertEqual(seen[0], None)
+            self.assertEqual(
+                sorted(header for header in seen if header),
+                ["bytes=0-7", "bytes=16-23", "bytes=24-31", "bytes=8-15"],
+            )
+
+    def test_a_large_download_fetches_several_ranges_and_resumes(self):
+        from neuralcomic import models
+
+        body = b"GGUF" + (b"x" * 28)
+        seen: list[str | None] = []
+        gate = threading.Lock()
+
+        def send(request):
+            with gate:
+                header = request.headers.get("range")
+                seen.append(header)
+                if header is None:
+                    return httpx.Response(
+                        200,
+                        content=b"",
+                        headers={"content-length": str(len(body)), "accept-ranges": "bytes"},
+                    )
+                start_text, end_text = header.split("=", 1)[1].split("-", 1)
+                start, end = int(start_text), int(end_text)
+                chunk = body[start:end + 1]
+                return httpx.Response(
+                    206,
+                    content=chunk,
+                    headers={
+                        "content-range": f"bytes {start}-{end}/{len(body)}",
+                        "content-length": str(len(chunk)),
+                    },
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "model.gguf"
+            folder = dest.with_name(dest.name + ".parts")
+            with patch.object(models, "_PARALLEL_MIN", len(body)), \
+                 patch.object(models, "_PARALLEL_PIECE", 8), \
+                 patch.object(models, "_PARALLEL_WORKERS", 4):
+                folder.mkdir()
+                (folder / "meta.json").write_text(json.dumps({"total": len(body), "piece": 8}), encoding="utf-8")
+                (folder / "00000").write_bytes(body[:8])
+                (folder / "00001").write_bytes(body[8:16])
+                with httpx.Client(transport=httpx.MockTransport(send)) as client:
+                    download_file(
+                        "https://huggingface.co/owner/name/resolve/main/model.gguf",
+                        dest,
+                        client=client,
+                        sha256=hashlib.sha256(body).hexdigest(),
+                    )
+            self.assertEqual(dest.read_bytes(), body)
+            self.assertFalse(folder.exists())
+            self.assertFalse(dest.with_name(dest.name + ".part").exists())
+            self.assertNotIn(None, seen)
+            requested = set(seen)
+            self.assertIn("bytes=16-23", requested)
+            self.assertIn("bytes=24-31", requested)
+            self.assertNotIn("bytes=0-7", requested)
+
+    def test_a_server_without_ranges_stays_on_one_connection(self):
+        from neuralcomic import models
+
+        body = b"GGUFmodel-bytes"
+        seen: list[str | None] = []
+
+        def send(request):
+            seen.append(request.headers.get("range"))
+            return httpx.Response(200, content=body, headers={"content-length": str(len(body))})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "model.gguf"
+            with patch.object(models, "_PARALLEL_MIN", 4), httpx.Client(transport=httpx.MockTransport(send)) as client:
+                download_file("https://huggingface.co/owner/name/resolve/main/model.gguf", dest, client=client)
+            self.assertEqual(dest.read_bytes(), body)
+            self.assertEqual(seen, [None])
 
 
 class FolderFileTests(unittest.TestCase):

@@ -36,18 +36,25 @@ def seat(role, *, load, up=True, pinned=False, held=0, ask=0):
 
 
 class AskTests(unittest.TestCase):
-    def test_a_first_mixed_model_wants_the_card_and_its_file(self):
+    def test_a_first_mixed_model_wants_its_file_and_a_little_card(self):
         commit, vram = ask_for(8 * GB, "hybrid", 6 * GB, None)
         self.assertEqual(commit, 8 * GB)
-        self.assertEqual(vram, 6 * GB - LOW_VRAM)
+        self.assertEqual(vram, LOW_VRAM)
 
     def test_a_recorded_mark_replaces_the_file_size(self):
-        self.assertEqual(ask_for(8 * GB, "hybrid", 6 * GB, (3 * GB, 2 * GB)), (3 * GB, 2 * GB))
+        self.assertEqual(ask_for(8 * GB, "hybrid", 6 * GB, (3 * GB, 2 * GB)), (3 * GB, LOW_VRAM))
 
-    def test_a_zero_card_mark_is_not_a_measurement(self):
+    def test_a_zero_card_mark_still_counts_as_commit(self):
         commit, vram = ask_for(8 * GB, "hybrid", 6 * GB, (3 * GB, 0))
         self.assertEqual(commit, 3 * GB)
-        self.assertEqual(vram, 6 * GB - LOW_VRAM)
+        self.assertEqual(vram, LOW_VRAM)
+
+    def test_a_gpu_high_water_raises_the_file_and_keeps_the_card_cushion(self):
+        self.assertEqual(
+            ask_for(13 * GB, "gpu", 6 * GB, (16 * GB, 0)),
+            (16 * GB, 16 * GB + LOW_VRAM),
+        )
+        self.assertEqual(ask_for(13 * GB, "gpu", 20 * GB, None), (13 * GB, 13 * GB + LOW_VRAM))
 
 
 class GateTests(unittest.TestCase):
@@ -74,7 +81,7 @@ class GateTests(unittest.TestCase):
 
     def test_a_zero_card_mark_does_not_block_a_model_that_has_already_run(self):
         commit, vram = load_ask(8 * GB, "hybrid", 6 * GB, (3 * GB, 0))
-        self.assertEqual((commit, vram), (3 * GB, 0))
+        self.assertEqual((commit, vram), (3 * GB, LOW_VRAM))
         room = Room(free_commit=20 * GB, free_vram=4 * GB, total_vram=6 * GB)
         stopped, ok = gate_plan([], "text", commit, vram, room, already_up=False)
         self.assertEqual(stopped, [])
@@ -88,23 +95,55 @@ class GateTests(unittest.TestCase):
         tight = Room(free_commit=LOW_COMMIT - 1, free_vram=6 * GB, total_vram=6 * GB)
         image = seat("image", load=60, held=8 * GB)
         stopped, ok = gate_plan([image], "text", 4 * GB, 0, tight, already_up=True)
-        self.assertEqual(stopped, ["image"])
+        self.assertEqual(stopped, [])
+        self.assertTrue(ok)
+        stopped, ok = gate_plan([], "text", 15 * GB, 0, tight, already_up=True)
+        self.assertEqual(stopped, [])
         self.assertTrue(ok)
 
     def test_mixed_story_without_a_card_mark_does_not_demand_the_whole_card(self):
         commit, vram = start_ask("text", 2 * GB, "hybrid", 6 * GB, None)
-        self.assertEqual((commit, vram), (2 * GB, 0))
+        self.assertEqual((commit, vram), (2 * GB, LOW_VRAM))
         measured = start_ask("text", 2 * GB, "hybrid", 6 * GB, (2 * GB, 1 * GB))
-        self.assertEqual(measured, (2 * GB, 1 * GB))
+        self.assertEqual(measured, (2 * GB, LOW_VRAM))
         gpu = start_ask("text", 4 * GB, "gpu", 6 * GB, None)
-        self.assertEqual(gpu, (4 * GB, 4 * GB))
+        self.assertEqual(gpu, (4 * GB, 4 * GB + LOW_VRAM))
+
+    def test_a_gpu_model_is_refused_on_a_card_it_does_not_fit_and_allowed_on_one_it_does(self):
+        weight = 13 * GB
+        peak = (16 * GB, 0)
+        commit, card = start_ask("text", weight, "gpu", 6 * GB, peak)
+        self.assertEqual((commit, card), (16 * GB, 16 * GB + LOW_VRAM))
+        small = Room(free_commit=20 * GB, free_vram=5 * GB, total_vram=6 * GB)
+        stopped, ok = gate_plan([], "text", commit, card, small, already_up=False)
+        self.assertEqual(stopped, [])
+        self.assertFalse(ok)
+        wide = Room(free_commit=18 * GB, free_vram=18 * GB, total_vram=20 * GB)
+        stopped, ok = gate_plan([], "text", commit, card, wide, already_up=False)
+        self.assertEqual(stopped, [])
+        self.assertTrue(ok)
+
+    def test_mixed_music_uses_its_card_drop_instead_of_the_folder(self):
+        folder = 22 * GB
+        used = 11 * GB
+        commit, card = start_ask("music", folder, "hybrid", 20 * GB, (0, used))
+        self.assertEqual((commit, card), (used, LOW_VRAM))
+        room = Room(free_commit=21 * GB, free_vram=19 * GB, total_vram=20 * GB)
+        stopped, ok = gate_plan([], "music", commit, card, room, already_up=False)
+        self.assertEqual(stopped, [])
+        self.assertTrue(ok)
+        small = Room(free_commit=21 * GB, free_vram=5 * GB, total_vram=6 * GB)
+        commit, card = start_ask("music", folder, "hybrid", 6 * GB, (0, used))
+        stopped, ok = gate_plan([], "music", commit, card, small, already_up=False)
+        self.assertEqual(card, LOW_VRAM)
+        self.assertTrue(ok)
 
     def test_mixed_music_without_a_card_mark_does_not_demand_the_whole_card(self):
         commit, vram = start_ask("music", 8 * GB, "hybrid", 6 * GB, None)
-        self.assertEqual(vram, 0)
+        self.assertEqual(vram, LOW_VRAM)
         self.assertEqual(commit, 8 * GB)
         kept, card = start_ask("music", 8 * GB, "hybrid", 6 * GB, (3 * GB, 2 * GB))
-        self.assertEqual((kept, card), (3 * GB, 2 * GB))
+        self.assertEqual((kept, card), (3 * GB, LOW_VRAM))
         still = start_ask("image", 8 * GB, "hybrid", 6 * GB, None)
         self.assertGreater(still[1], 0)
 
@@ -113,12 +152,12 @@ class GateTests(unittest.TestCase):
         self.assertIsNone(shown_peak("music", (0, 5 * GB)))
         self.assertEqual(shown_peak("image", (0, 5 * GB)), (0, 5 * GB))
         commit, vram = start_ask("voice", 2 * GB, "gpu", 6 * GB, (0, 5 * GB))
-        self.assertEqual((commit, vram), (2 * GB, 2 * GB))
+        self.assertEqual((commit, vram), (5 * GB, 5 * GB + LOW_VRAM))
         unknown, card = start_ask("voice", 0, "gpu", 6 * GB, (0, 5 * GB))
-        self.assertEqual((unknown, card), (0, 0))
+        self.assertEqual((unknown, card), (5 * GB, 5 * GB + LOW_VRAM))
         music_commit, music_card = start_ask("music", 8 * GB, "hybrid", 6 * GB, (0, 5 * GB))
-        self.assertEqual(music_card, 0)
-        self.assertEqual(music_commit, 8 * GB)
+        self.assertEqual(music_commit, 5 * GB)
+        self.assertEqual(music_card, LOW_VRAM)
 
     def test_stopping_does_not_by_itself_open_the_higher_line(self):
         total = 6 * GB

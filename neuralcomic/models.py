@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 from dataclasses import dataclass
@@ -32,6 +33,11 @@ _REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _REVISION = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 _MIN_WEIGHT = 1_000_000
 _CHUNK = 1024 * 1024
+# One connection to a Hugging Face edge is often stuck near 2 MB/s. A large
+# file is split into pieces and several pieces download at once.
+_PARALLEL_MIN = 16 * 1024 * 1024
+_PARALLEL_PIECE = 8 * 1024 * 1024
+_PARALLEL_WORKERS = 8
 
 
 def huggingface_url(repo: str, revision: str, filename: str) -> str:
@@ -481,8 +487,9 @@ class CatalogModel:
         for item in self.files:
             if not item.repo or not item.filename:
                 return []
-            for path in (item.path, item.path.with_name(item.path.name + ".part")):
-                if path.is_file():
+            names = (item.path, item.path.with_name(item.path.name + ".part"), _parts_dir(item.path))
+            for path in names:
+                if path.is_file() or path.is_dir():
                     found.append(path)
         return found
 
@@ -681,6 +688,19 @@ _VOICE_FILES = {
         "special_tokens_map.json",
         "added_tokens.json",
     ],
+    "openbmb/VoxCPM2": [
+        "model.safetensors",
+        "audiovae.pth",
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "tokenization_voxcpm2.py",
+    ],
+}
+_VOICE_IDS = {
+    "ResembleAI/chatterbox-turbo": "chatterbox",
+    "openbmb/VoxCPM2": "voxcpm2",
 }
 # ACE-Step 1.5 turbo, MIT. Paths stay as published so the runner can load the folder.
 _MUSIC_FILES = {
@@ -921,6 +941,8 @@ def _stored_name(repo: str, filename: str) -> str:
     keeps the published folders too, so two of them do not overwrite each other.
     """
     parts = _path_parts(filename)
+    if repo.split("/")[-1].lower() == "voxcpm2":
+        return str(Path("VoxCPM2") / parts[-1])
     if Path(parts[-1]).stem.lower() not in _GENERIC:
         return parts[-1]
     if len(parts) == 1:
@@ -1443,8 +1465,8 @@ def _entry_model(entry: dict, root: Path) -> CatalogModel:
             expected=0,
             cpu_only=False,
             steps=0,
-            engine="chatterbox" if repo in _VOICE_FILES else "",
-            splits=repo not in _VOICE_FILES,
+            engine=_VOICE_IDS.get(repo, ""),
+            splits=repo not in _VOICE_IDS,
             exe=None,
             folder=False,
             builtin=False,
@@ -1542,8 +1564,8 @@ def seat_id(entry: dict) -> str | None:
         return music["id"]
     if filename:
         return _model_id(repo, filename)
-    if repo in _VOICE_FILES:
-        return "chatterbox"
+    if repo in _VOICE_IDS:
+        return _VOICE_IDS[repo]
     return None
 
 
@@ -1744,7 +1766,10 @@ class ModelLibrary:
                 raise ValueError("That file is not a downloaded model.")
             if resolved in shared:
                 continue
-            path.unlink()
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
             removed = True
             log.info("removed %s", path)
         if not removed:
@@ -2017,6 +2042,10 @@ def _huggingface_sha256(repo: str, revision: str, filename: str) -> str:
     return cached_remote_hash(item)
 
 
+class _RangesRefused(Exception):
+    """This server sent the whole file when asked for a byte range."""
+
+
 def download_file(
     url: str,
     dest: Path,
@@ -2027,8 +2056,6 @@ def download_file(
     sha256: str = "",
 ) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".part")
-    existing = partial.stat().st_size if partial.is_file() else 0
     expected = _normalize_sha256(sha256)
     if not expected and client is None:
         expected = _published_sha256(url)
@@ -2036,11 +2063,53 @@ def download_file(
     token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    if existing:
-        headers["Range"] = f"bytes={existing}-"
     owns_client = client is None
     if client is None:
-        client = httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0))
+        client = httpx.Client(
+            follow_redirects=True,
+            timeout=httpx.Timeout(30.0, read=120.0),
+            limits=httpx.Limits(max_connections=_PARALLEL_WORKERS, max_keepalive_connections=_PARALLEL_WORKERS),
+        )
+    try:
+        resumed = _parts_state(dest)
+        if resumed is not None:
+            total, done = resumed
+            _download_in_pieces(
+                url, dest, total, done, headers, client, on_progress, should_stop, expected, allow_fallback=False,
+            )
+            return
+        folder = _parts_dir(dest)
+        if folder.exists():
+            shutil.rmtree(folder, ignore_errors=True)
+        split = _download_one_stream(
+            url, dest, headers, client, on_progress, should_stop, expected, allow_split=True,
+        )
+        if split:
+            _download_in_pieces(
+                url, dest, split, [], headers, client, on_progress, should_stop, expected, allow_fallback=True,
+            )
+    finally:
+        if owns_client:
+            client.close()
+
+
+def _download_one_stream(
+    url: str,
+    dest: Path,
+    headers: dict[str, str],
+    client: httpx.Client,
+    on_progress: Callable[[int, int], None] | None,
+    should_stop: Callable[[], bool] | None,
+    expected: str,
+    *,
+    allow_split: bool,
+) -> int:
+    """Download on one connection. Returns the file size when it should be split instead."""
+    partial = dest.with_name(dest.name + ".part")
+    existing = partial.stat().st_size if partial.is_file() else 0
+    request_headers = dict(headers)
+    if existing:
+        request_headers["Range"] = f"bytes={existing}-"
     digest = hashlib.sha256()
 
     def feed(blob: bytes) -> None:
@@ -2055,49 +2124,259 @@ def download_file(
                     break
                 feed(block)
 
-    def reject_hash() -> None:
+    with client.stream("GET", url, headers=request_headers) as response:
+        if response.status_code == 416 and existing:
+            received, total = existing, existing
+            if expected:
+                hash_file(partial)
+        else:
+            response.raise_for_status()
+            received, total, mode = _resume_state(response, existing)
+            if mode == "wb" and partial.exists():
+                partial.unlink()
+                received = 0
+            if allow_split and mode == "wb" and total >= _PARALLEL_MIN and _ranges_ok(response):
+                return total
+            if mode == "ab" and expected and partial.is_file():
+                hash_file(partial)
+            with partial.open(mode) as handle:
+                if on_progress is not None:
+                    on_progress(received, total)
+                for chunk in response.iter_bytes(_CHUNK):
+                    if should_stop and should_stop():
+                        raise DownloadCancelled()
+                    if not chunk:
+                        continue
+                    handle.write(chunk)
+                    feed(chunk)
+                    if should_stop and should_stop():
+                        raise DownloadCancelled()
+                    received += len(chunk)
+                    if on_progress is not None:
+                        on_progress(received, total)
+        if total and received != total:
+            raise RuntimeError(f"download stopped early ({received} of {total} bytes)")
         if expected and digest.hexdigest() != expected:
             partial.unlink(missing_ok=True)
             raise RuntimeError(f"checksum mismatch for {dest.name}")
+    _reject_download(partial, dest)
+    dest.unlink(missing_ok=True)
+    partial.replace(dest)
+    return 0
 
+
+def _download_in_pieces(
+    url: str,
+    dest: Path,
+    total: int,
+    done: list[int],
+    headers: dict[str, str],
+    client: httpx.Client,
+    on_progress: Callable[[int, int], None] | None,
+    should_stop: Callable[[], bool] | None,
+    expected: str,
+    *,
+    allow_fallback: bool,
+) -> None:
+    """Fetch a large file as several ranged pieces at once."""
+    folder = _parts_dir(dest)
+    folder.mkdir(parents=True, exist_ok=True)
+    count = _piece_count(total)
+    finished = {index for index in done if 0 <= index < count}
+    _save_parts(folder, total)
+    pending = [index for index in range(count) if index not in finished]
+    lock = threading.Lock()
+    inflight: dict[int, int] = {}
+    errors: list[BaseException] = []
+    workers = max(1, min(_PARALLEL_WORKERS, len(pending)))
+    if pending:
+        log.info("downloading %s in %s pieces on %s connections", dest.name, count, workers)
+
+    def report() -> None:
+        if on_progress is None:
+            return
+        received = sum(_piece_length(index, total) for index in finished)
+        received += sum(inflight.values())
+        on_progress(received, total)
+
+    def take() -> int | None:
+        with lock:
+            if errors or not pending:
+                return None
+            return pending.pop()
+
+    def worker() -> None:
+        while True:
+            if should_stop and should_stop():
+                with lock:
+                    errors.append(DownloadCancelled())
+                return
+            index = take()
+            if index is None:
+                return
+            try:
+                _fetch_piece(url, folder, total, index, headers, client, lock, inflight, report, should_stop)
+            except DownloadCancelled as exc:
+                with lock:
+                    errors.append(exc)
+                return
+            except _RangesRefused as exc:
+                with lock:
+                    errors.append(exc)
+                return
+            except Exception as exc:
+                with lock:
+                    errors.append(exc)
+                return
+            with lock:
+                finished.add(index)
+                inflight.pop(index, None)
+                report()
+
+    if pending:
+        threads = [threading.Thread(target=worker, name=f"neuralcomic-download-{index}", daemon=True) for index in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    refused = next((item for item in errors if isinstance(item, _RangesRefused)), None)
+    if refused is not None and not finished and allow_fallback:
+        shutil.rmtree(folder, ignore_errors=True)
+        log.info("ranges were refused for %s, downloading on one connection", dest.name)
+        _download_one_stream(url, dest, headers, client, on_progress, should_stop, expected, allow_split=False)
+        return
+    cancelled = next((item for item in errors if isinstance(item, DownloadCancelled)), None)
+    if cancelled is not None:
+        raise cancelled
+    if errors:
+        raise errors[0]
+    if len(finished) != count:
+        raise RuntimeError(f"download stopped early ({len(finished)} of {count} pieces)")
+    partial = dest.with_name(dest.name + ".part")
+    digest = hashlib.sha256()
     try:
-        with client.stream("GET", url, headers=headers) as response:
-            if response.status_code == 416 and existing:
-                received, total = existing, existing
-                if expected:
-                    hash_file(partial)
-            else:
-                response.raise_for_status()
-                received, total, mode = _resume_state(response, existing)
-                if mode == "wb" and partial.exists():
-                    partial.unlink()
-                    received = 0
-                if mode == "ab" and expected and partial.is_file():
-                    hash_file(partial)
-                with partial.open(mode) as handle:
-                    if on_progress is not None:
-                        on_progress(received, total)
-                    for chunk in response.iter_bytes(_CHUNK):
-                        if should_stop and should_stop():
-                            raise DownloadCancelled()
-                        if not chunk:
-                            continue
-                        handle.write(chunk)
-                        feed(chunk)
-                        if should_stop and should_stop():
-                            raise DownloadCancelled()
-                        received += len(chunk)
-                        if on_progress is not None:
-                            on_progress(received, total)
-            if total and received != total:
-                raise RuntimeError(f"download stopped early ({received} of {total} bytes)")
-            reject_hash()
+        with partial.open("wb") as handle:
+            for index in range(count):
+                piece = _piece_path(folder, index)
+                blob = piece.read_bytes()
+                handle.write(blob)
+                digest.update(blob)
+                piece.unlink()
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise
+    shutil.rmtree(folder, ignore_errors=True)
+    try:
         _reject_download(partial, dest)
-        dest.unlink(missing_ok=True)
-        partial.replace(dest)
-    finally:
-        if owns_client:
-            client.close()
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise
+    if expected and digest.hexdigest() != expected:
+        partial.unlink(missing_ok=True)
+        raise RuntimeError(f"checksum mismatch for {dest.name}")
+    dest.unlink(missing_ok=True)
+    partial.replace(dest)
+
+
+def _fetch_piece(
+    url: str,
+    folder: Path,
+    total: int,
+    index: int,
+    headers: dict[str, str],
+    client: httpx.Client,
+    lock: threading.Lock,
+    inflight: dict[int, int],
+    report: Callable[[], None],
+    should_stop: Callable[[], bool] | None,
+) -> None:
+    start, end = _piece_bounds(index, total)
+    request_headers = dict(headers)
+    request_headers["Range"] = f"bytes={start}-{end - 1}"
+    blob = bytearray()
+    with client.stream("GET", url, headers=request_headers) as response:
+        if response.status_code == 200:
+            raise _RangesRefused()
+        response.raise_for_status()
+        if response.status_code != 206:
+            raise RuntimeError(f"download stopped early (HTTP {response.status_code})")
+        for chunk in response.iter_bytes(_CHUNK):
+            if should_stop and should_stop():
+                raise DownloadCancelled()
+            if not chunk:
+                continue
+            blob += chunk
+            with lock:
+                inflight[index] = len(blob)
+                report()
+            if should_stop and should_stop():
+                raise DownloadCancelled()
+    if len(blob) != end - start:
+        raise RuntimeError(f"download stopped early ({len(blob)} of {end - start} bytes)")
+    temp = folder / f"{index:05d}.tmp"
+    temp.write_bytes(blob)
+    temp.replace(_piece_path(folder, index))
+
+
+def _piece_count(total: int) -> int:
+    return max(1, (total + _PARALLEL_PIECE - 1) // _PARALLEL_PIECE)
+
+
+def _piece_bounds(index: int, total: int) -> tuple[int, int]:
+    start = index * _PARALLEL_PIECE
+    return start, min(start + _PARALLEL_PIECE, total)
+
+
+def _piece_length(index: int, total: int) -> int:
+    start, end = _piece_bounds(index, total)
+    return end - start
+
+
+def _ranges_ok(response: httpx.Response) -> bool:
+    return "bytes" in response.headers.get("accept-ranges", "").lower()
+
+
+def _parts_dir(dest: Path) -> Path:
+    return dest.with_name(dest.name + ".parts")
+
+
+def _piece_path(folder: Path, index: int) -> Path:
+    return folder / f"{index:05d}"
+
+
+def _parts_state(dest: Path) -> tuple[int, list[int]] | None:
+    """Pieces already saved for a split download, when the note matches this build."""
+    folder = _parts_dir(dest)
+    meta = folder / "meta.json"
+    if not meta.is_file():
+        return None
+    try:
+        body = json.loads(meta.read_text(encoding="utf-8"))
+        total = int(body["total"])
+        piece = int(body["piece"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if piece != _PARALLEL_PIECE or total < _PARALLEL_MIN:
+        return None
+    done = []
+    for index in range(_piece_count(total)):
+        path = _piece_path(folder, index)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size == _piece_length(index, total):
+            done.append(index)
+    return total, done
+
+
+def _save_parts(folder: Path, total: int) -> None:
+    meta = folder / "meta.json"
+    payload = json.dumps({"total": total, "piece": _PARALLEL_PIECE})
+    temp = meta.with_name(meta.name + ".tmp")
+    temp.write_text(payload, encoding="utf-8")
+    temp.replace(meta)
 
 
 def watch_process(proc, should_stop, on_line) -> int:

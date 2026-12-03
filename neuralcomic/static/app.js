@@ -56,6 +56,9 @@ const work = document.querySelector("#work");
 const workFill = document.querySelector("#work-fill");
 const workSpin = document.querySelector("#work-spin");
 const themeLabel = document.querySelector("#theme-label");
+const themeInstruct = document.querySelector("#theme-instruct");
+const instructModal = document.querySelector("#instruct-modal");
+const instructLines = document.querySelector("#instruct-lines");
 const themeStyle = document.querySelector("#theme-style");
 const sceneNo = document.querySelector("#scene-no");
 const stateList = document.querySelector("#state-list");
@@ -347,7 +350,7 @@ function themeStyles(theme) {
   }
   return {
     writing_style: theme.writing_style || "",
-    art_style: theme.art_style || theme.visual_style || "",
+    art_style: theme.art_style || theme.visual_style || theme.image_style || "",
     narration_style: theme.narration_style || "",
     music_style: theme.music_style || "",
     music_bpm: theme.music_bpm || null,
@@ -876,6 +879,7 @@ function paint(session) {
   const scene = currentScene(session);
   if (!scene) return;
   fadeLine(themeLabel, session.theme);
+  if (instructModal && instructModal.open) paintInstruct(session.bible);
   const lore = (session.bible && session.bible.lore) || "";
   themeStyle.textContent = lore;
   themeStyle.hidden = !lore;
@@ -1044,7 +1048,12 @@ async function watchMemory(sessionId) {
   }
 }
 
-function playNarration() {
+function clipIsPlaying(src) {
+  if (!src || voice.paused || voice.ended) return false;
+  return state.audioKey === src || voice.src.endsWith(src);
+}
+
+function playNarration(force = false) {
   const session = state.session;
   if (!session) return;
   const clips = (currentScene(session).panels || []).filter((panel) => panel && panel.audio);
@@ -1052,6 +1061,7 @@ function playNarration() {
     setMusicDuck(false);
     return;
   }
+  if (!force && clips.some((panel) => clipIsPlaying(mediaUrl(session.id, panel.audio)))) return;
   let index = 0;
   const playNext = () => {
     if (index >= clips.length) {
@@ -1063,6 +1073,9 @@ function playNarration() {
     state.audioKey = src;
     setMusicDuck(true);
     voice.src = src;
+    if (force) {
+      try { voice.currentTime = 0; } catch { /* The file has not loaded yet. */ }
+    }
     voice.play().catch(() => setMusicDuck(false));
   };
   voice.onended = playNext;
@@ -1732,36 +1745,75 @@ themeForm.addEventListener("submit", (event) => {
   startTheme(themeInput.value, { styles: formStyles() });
 });
 
-function openStyleModal() {
-  if (!styleModal || styleModal.open) return;
-  styleModal.classList.remove("shown", "closing");
-  styleModal.showModal();
+function openDialog(dialog) {
+  if (!dialog || dialog.open) return;
+  dialog.classList.remove("shown", "closing");
+  dialog.showModal();
   requestAnimationFrame(() => {
-    requestAnimationFrame(() => styleModal.classList.add("shown"));
+    requestAnimationFrame(() => dialog.classList.add("shown"));
   });
 }
 
-function closeStyleModal() {
-  if (!styleModal || !styleModal.open || styleModal.classList.contains("closing")) return;
-  styleModal.classList.add("closing");
-  styleModal.classList.remove("shown");
+function closeDialog(dialog) {
+  if (!dialog || !dialog.open || dialog.classList.contains("closing")) return;
+  dialog.classList.add("closing");
+  dialog.classList.remove("shown");
   let settled = false;
   const finish = () => {
     if (settled) return;
     settled = true;
-    styleModal.removeEventListener("transitionend", onEnd);
-    styleModal.classList.remove("closing");
-    if (styleModal.open) styleModal.close();
+    dialog.removeEventListener("transitionend", onEnd);
+    dialog.classList.remove("closing");
+    if (dialog.open) dialog.close();
   };
   const onEnd = (event) => {
-    if (event.target === styleModal && event.propertyName === "opacity") finish();
+    if (event.target === dialog && event.propertyName === "opacity") finish();
   };
-  styleModal.addEventListener("transitionend", onEnd);
+  dialog.addEventListener("transitionend", onEnd);
   if (reduceMotion.matches) finish();
   else setTimeout(finish, motionMs() + 80);
 }
 
+function paintInstruct(bible) {
+  if (!instructLines) return;
+  instructLines.replaceChildren();
+  const styles = themeStyles(bible);
+  if (!stylesReady(styles)) {
+    const waiting = document.createElement("p");
+    waiting.className = "theme-wait";
+    waiting.textContent = bible && bible.style_tried ? "The styles did not come back." : "Writing the styles";
+    instructLines.appendChild(waiting);
+    return;
+  }
+  STYLE_ORDER.forEach(([key, label]) => {
+    instructLines.appendChild(styleParagraph(label, styleLineText(key, styles)));
+  });
+}
+
+function openStyleModal() {
+  openDialog(styleModal);
+}
+
+function closeStyleModal() {
+  closeDialog(styleModal);
+}
+
+function openInstructModal() {
+  const bible = state.session && state.session.bible;
+  paintInstruct(bible);
+  openDialog(instructModal);
+}
+
 styleOpen.addEventListener("click", openStyleModal);
+themeInstruct.addEventListener("click", openInstructModal);
+instructModal.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  closeDialog(instructModal);
+});
+instructModal.querySelector("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  closeDialog(instructModal);
+});
 loadingStylesToggle.addEventListener("click", () => {
   setLoadingStylesOpen(!loadingStylePanel.classList.contains("open"));
 });
@@ -1845,7 +1897,7 @@ loadingAbort.addEventListener("click", showTitle);
 
 replay.addEventListener("click", () => {
   if (!state.session) return;
-  playNarration();
+  playNarration(true);
 });
 
 home.addEventListener("click", showTitle);
@@ -2586,9 +2638,11 @@ function policyLine(plan) {
   return "Each model loads for its turn, then leaves.";
 }
 
-function cardRefused(roleId) {
+function sideRefused(roleId, kind) {
   const pick = draftPick(roleId);
-  return Boolean(pick && pick.device && pick.device.id === "gpu" && pick.device.fits === false);
+  if (!pick || !pick.device || pick.device.fits !== false) return false;
+  if (kind === "gpu") return pick.device.id === "gpu";
+  return (pick.device.ram_bytes || 0) > 0;
 }
 
 function residentSlices(moment, kind) {
@@ -2599,7 +2653,7 @@ function residentSlices(moment, kind) {
     const bytes = (seat && seat[kind]) || 0;
     if (bytes <= 0) continue;
     const resident = role === "text" || role === "image" ? "ours" : "join";
-    slices.push({ role, bytes, name: kind === "gpu" && cardRefused(role) ? "over" : resident });
+    slices.push({ role, bytes, name: sideRefused(role, kind) ? "over" : resident });
   }
   return slices;
 }
@@ -2638,7 +2692,7 @@ function memoryBars(moments) {
     const ram = residentSlices(present, "ram");
     const stayed = [...gpu, ...ram].some((slice) => slice.name === "ours");
     const joined = [...gpu, ...ram].some((slice) => slice.name === "join");
-    const over = gpu.some((slice) => slice.name === "over");
+    const over = [...gpu, ...ram].some((slice) => slice.name === "over");
     return { key, label, gpu, ram, stayed, joined, over };
   });
 }
@@ -3123,7 +3177,7 @@ function appendModelMeta(card, role, model) {
 
 function placeWord(id) {
   if (id === "hybrid") return "MIXED";
-  if (id === "cpu") return "CPU";
+  if (id === "cpu") return "RAM";
   return "GPU";
 }
 
