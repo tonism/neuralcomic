@@ -2,13 +2,6 @@
   "models": [
     {
       "source": "hf",
-      "target": "tiiuae/Falcon-H1-0.5B-Instruct-GGUF@9bf0c2d4391cf4850aa62bfee1d8fe71afba8be2/Falcon-H1-0.5B-Instruct-Q4_K_M.gguf",
-      "comment": "Very fast, plain scattered scenes",
-      "temperature": 0.3,
-      "remind": true
-    },
-    {
-      "source": "hf",
       "target": "ibm-granite/granite-4.1-3b-GGUF@ab4701481089b58a082ef63cc1cee738887293ff/granite-4.1-3b-Q3_K_M.gguf",
       "comment": "Fast, one plain continuous scene",
       "ngram": true

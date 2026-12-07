@@ -553,7 +553,14 @@ def _generate_gguf(
 
     def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
         try:
-            return proc.run(args, timeout=900, cwd=str(folder), env=env, on_output=watch.on_output)
+            return proc.run(
+                args,
+                timeout=900,
+                cwd=str(folder),
+                env=env,
+                on_output=watch.on_output,
+                survive_catchup=True,
+            )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("the music took too long") from exc
 
@@ -657,7 +664,13 @@ def generate_take(
     watch = timings.ReadyWatch("weights ready")
     try:
         with residency.using("music"):
-            completed = proc.run(args, timeout=900, cwd=str(folder), on_output=watch.on_output)
+            completed = proc.run(
+                args,
+                timeout=900,
+                cwd=str(folder),
+                on_output=watch.on_output,
+                survive_catchup=True,
+            )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("the music took too long") from exc
     if proc.cancelled() or completed.returncode != 0 or not audio_ready(output):

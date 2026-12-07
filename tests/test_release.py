@@ -5,6 +5,7 @@ from pathlib import Path
 
 from neuralcomic import config, pipeline, server, session_store
 from neuralcomic.director import apply_state, store_summary
+from neuralcomic.engines import proc
 from neuralcomic.engines.image import (
     _device_args,
     _vram_budget,
@@ -348,6 +349,23 @@ class MediaFileTests(unittest.TestCase):
             pipeline._catchup_detail(False, False, True, True, True, False),
             "The scene is open. The music is still being composed.",
         )
+        tracks = pipeline.catchup_tracks(page=(900.0, 20.0), narration=(1000.0, 12.0), music=(1004.0, 0.4))
+        self.assertEqual(tracks["page"], {"started": 900.0, "expected_seconds": 20.0})
+        self.assertEqual(tracks["narration"], {"started": 1000.0, "expected_seconds": 12.0})
+        self.assertIsNone(tracks["music"]["expected_seconds"])
+        self.assertEqual(tracks["music"]["started"], 1004.0)
+        self.assertEqual(pipeline.catchup_tracks(page=None, narration=None, music=None), {})
+
+    def test_a_new_action_drops_the_catchup_and_then_clears_it(self):
+        pipeline._arm_background(12)
+        try:
+            self.assertTrue(pipeline.catchup_live())
+            pipeline.drop_catchup()
+            self.assertTrue(proc.catchup_dropped())
+        finally:
+            pipeline._clear_background()
+        self.assertFalse(pipeline.catchup_live())
+        self.assertFalse(proc.catchup_dropped())
 
 
 class SaveTests(unittest.TestCase):

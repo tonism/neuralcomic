@@ -105,7 +105,6 @@ class ModelConfigTests(unittest.TestCase):
         self.assertEqual(
             ids,
             [
-                "falcon-h1-0.5b",
                 "granite-4.1-3b",
                 "mistral-7b-v0.3",
                 "qwen35-9b",
@@ -127,7 +126,6 @@ class ModelConfigTests(unittest.TestCase):
             ],
         )
         tags = {item.id: item.tag for item in config.library.catalog()}
-        self.assertEqual(tags["falcon-h1-0.5b"], "Very fast, plain scattered scenes")
         self.assertEqual(tags["granite-4.1-3b"], "Fast, one plain continuous scene")
         self.assertEqual(tags["mistral-7b-v0.3"], "Plain scenes in a continuous world")
         self.assertEqual(tags["qwen35-9b"], "Slow, populated scenes in a solid world")
@@ -234,24 +232,13 @@ class ModelConfigTests(unittest.TestCase):
         self.assertTrue(by_id["granite-4.1-3b"].ngram)
         self.assertTrue(by_id["mistral-7b-v0.3"].ngram)
         self.assertFalse(by_id["qwen35-9b"].ngram)
-        self.assertFalse(by_id["falcon-h1-0.5b"].ngram)
 
-    def test_falcon_keeps_its_own_scene_settings(self):
-        falcon = next(item for item in config.library.catalog() if item.id == "falcon-h1-0.5b")
-        self.assertEqual(falcon.role, "text")
-        self.assertEqual(falcon.temperature, 0.3)
-        self.assertTrue(falcon.remind)
-        granite = next(item for item in config.library.catalog() if item.id == "granite-4.1-3b")
-        self.assertEqual(granite.role, "text")
-        self.assertIsNone(granite.temperature)
-        self.assertFalse(granite.remind)
+    def test_story_models_share_the_scene_settings(self):
+        stories = [item for item in config.library.catalog() if item.role == "text"]
+        self.assertTrue(stories)
+        self.assertTrue(all(item.temperature is None and item.remind is False for item in stories))
+        granite = next(item for item in stories if item.id == "granite-4.1-3b")
         self.assertTrue(granite.ngram)
-        shared = [
-            item for item in config.library.catalog()
-            if item.role == "text" and item.id != falcon.id
-        ]
-        self.assertTrue(shared)
-        self.assertTrue(all(item.temperature is None and item.remind is False for item in shared))
 
     def test_models_sort_by_size(self):
         for role in ("text", "image", "voice", "music"):
@@ -971,6 +958,13 @@ class FolderFileTests(unittest.TestCase):
                         },
                         {
                             "source": "hf",
+                            "target": "tiiuae/Falcon-H1-0.5B-Instruct-GGUF@9bf0c2d4391cf4850aa62bfee1d8fe71afba8be2/Falcon-H1-0.5B-Instruct-Q4_K_M.gguf",
+                            "comment": "Very fast, plain scattered scenes",
+                            "temperature": 0.3,
+                            "remind": True,
+                        },
+                        {
+                            "source": "hf",
                             "target": "someone/Extra-GGUF@abc/extra-Q4_K_M.gguf",
                             "comment": "A model I added",
                         },
@@ -986,6 +980,7 @@ class FolderFileTests(unittest.TestCase):
             self.assertTrue(king[0]["target"].endswith("Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf"))
             self.assertEqual(king[0]["comment"], "Quick, vivid scenes in a strong world")
             self.assertEqual(king[0]["draft"], 2)
+            self.assertFalse(any("Falcon" in str(row.get("target")) for row in rows))
             added = rows[-1]
             self.assertTrue(added["target"].endswith("extra-Q4_K_M.gguf"))
             self.assertEqual(added["comment"], "A model I added")

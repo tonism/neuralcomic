@@ -112,6 +112,7 @@ class Job:
     visual_style: str = ""
     styles: dict = field(default_factory=dict)
     lore: str = ""
+    tracks: dict = field(default_factory=dict)
 
 
 class Jobs:
@@ -143,6 +144,7 @@ class Jobs:
         visual_style: str = "",
         styles: dict | None = None,
         lore: str | None = None,
+        tracks: dict | None = None,
     ) -> None:
         with self._lock:
             if clock:
@@ -164,6 +166,8 @@ class Jobs:
                     job.visual_style = art
             if lore is not None:
                 job.lore = lore
+            if tracks is not None:
+                job.tracks = dict(tracks)
 
     def complete(self, job: Job, *, error: str | None = None, session_id: str | None = None) -> None:
         with self._lock:
@@ -197,6 +201,7 @@ class Jobs:
                 "visual_style": job.visual_style,
                 "styles": dict(job.styles),
                 "lore": job.lore,
+                "tracks": dict(job.tracks),
             }
 
 
@@ -216,6 +221,7 @@ def _progress(job: Job):
         visual_style: str = "",
         styles: dict | None = None,
         lore: str | None = None,
+        tracks: dict | None = None,
     ) -> None:
         jobs.update(
             job,
@@ -229,6 +235,7 @@ def _progress(job: Job):
             visual_style=visual_style,
             styles=styles,
             lore=lore,
+            tracks=tracks,
         )
 
     return report
@@ -518,14 +525,17 @@ def act(body: ActBody) -> dict:
         raise HTTPException(404, "No such story")
     job = jobs.create()
     job.session_id = body.session_id
+    dropping = pipeline.catchup_live()
+    if dropping:
+        pipeline.drop_catchup()
     waiting = pipeline.turn_busy()
     expect = pipeline.scene_expect(body.session_id)
-    tail = pipeline.background_remaining()
-    if expect is not None and tail > 0:
-        expect += tail
-    job.expected_seconds = expect
-    if waiting:
+    if waiting and not dropping:
+        tail = pipeline.background_remaining()
+        if expect is not None and tail > 0:
+            expect += tail
         job.detail = "Finishing this scene"
+    job.expected_seconds = expect
     _start_thread(
         job,
         lambda progress: pipeline.take_action(body.session_id, body.action, progress, wait=waiting),

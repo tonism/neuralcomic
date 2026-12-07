@@ -12,10 +12,16 @@ import subprocess
 import threading
 from typing import Any
 
+class CatchupDropped(RuntimeError):
+    """The player moved on. This page, narration, or loop can stop."""
+
+
 _lock = threading.Lock()
 _live: dict[int, subprocess.Popen] = {}
 _cancel = threading.Event()
 _closing = threading.Event()
+_drop_catchup = threading.Event()
+_survive: set[int] = set()
 
 
 def hidden_kwargs() -> dict[str, Any]:
@@ -88,6 +94,34 @@ def request_cancel() -> None:
     stop_children()
 
 
+def catchup_dropped() -> bool:
+    return _drop_catchup.is_set()
+
+
+def request_catchup_drop() -> None:
+    """Stop a page or narration the player has already left behind."""
+    _drop_catchup.set()
+
+
+def clear_catchup_drop() -> None:
+    _drop_catchup.clear()
+
+
+def stop_except(keep: set[int]) -> None:
+    """Stop tools other than the ones a following scene still needs.
+
+    A music cue is in the survived set and is left running.
+    """
+    with _lock:
+        spared = set(keep) | set(_survive)
+        doomed = [proc for pid, proc in _live.items() if pid not in spared]
+        for proc in doomed:
+            _live.pop(proc.pid, None)
+    for proc in doomed:
+        if proc.poll() is None:
+            kill_tree(proc.pid)
+
+
 def run(
     args: list[str],
     *,
@@ -95,6 +129,7 @@ def run(
     cwd: str,
     env: dict[str, str] | None = None,
     on_output=None,
+    survive_catchup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run a tool and remember it until it exits, so abort can stop it.
 
@@ -125,6 +160,9 @@ def run(
         **windows,
     )
     register(proc)
+    if survive_catchup and proc.pid:
+        with _lock:
+            _survive.add(proc.pid)
     if closing() or cancelled():
         kill_tree(proc.pid)
         forget(proc.pid)
@@ -176,4 +214,5 @@ def run(
         )
     finally:
         with _lock:
+            _survive.discard(proc.pid)
             _live.pop(proc.pid, None)

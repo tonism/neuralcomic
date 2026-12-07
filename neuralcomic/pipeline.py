@@ -33,6 +33,7 @@ _llm_lock = threading.Lock()
 model_gate = threading.RLock()
 _tail_lock = threading.Lock()
 _tail_until = 0.0
+_catchup_live = False
 _text_loading = 0
 _themes_guard = threading.Lock()
 _themes_state = {"ready": False, "themes": [], "error": None, "busy": False, "styling": False}
@@ -467,16 +468,41 @@ def _piece_left(role: str, started: float | None, needed: bool, done: bool) -> f
 
 def _arm_background(seconds: float) -> None:
     """Remember when the catch-up work should be finished."""
-    global _tail_until
+    global _tail_until, _catchup_live
     with _tail_lock:
+        _catchup_live = True
         seconds = max(0.0, float(seconds))
         _tail_until = time.monotonic() + seconds if seconds > 0 else 0.0
 
 
 def _clear_background() -> None:
-    global _tail_until
+    global _tail_until, _catchup_live
     with _tail_lock:
         _tail_until = 0.0
+        _catchup_live = False
+    proc.clear_catchup_drop()
+
+
+def catchup_live() -> bool:
+    """True after the scene has opened and a page, narration, or loop is still running."""
+    with _tail_lock:
+        return _catchup_live
+
+
+def drop_catchup() -> None:
+    """Stop the page and narration the player left by choosing the next scene.
+
+    The music cue keeps going, and so does the story model. The picture server
+    stays up unless it is in the middle of this page, and then that draw stops.
+    """
+    if not catchup_live():
+        return
+    proc.request_catchup_drop()
+    keep: set[int] = set()
+    for holder in (getattr(llm, "_proc", None), getattr(image_engine.resident, "_proc", None)):
+        if holder is not None and holder.poll() is None and holder.pid:
+            keep.add(int(holder.pid))
+    proc.stop_except(keep)
 
 
 def background_remaining() -> float:
@@ -924,6 +950,22 @@ def _joined(parts: list[str]) -> str:
     return f"{', '.join(parts[:-1])}, and {parts[-1]}"
 
 
+def catchup_tracks(*, page=None, narration=None, music=None) -> dict:
+    """Wall-clock progress for each piece still running after the scene opens.
+
+    A piece is (started unix time or None, expected seconds). None means
+    that piece is not running.
+    """
+    tracks = {}
+    for name, piece in (("page", page), ("narration", narration), ("music", music)):
+        if piece is None:
+            continue
+        started, expected = piece
+        seconds = float(expected) if expected and float(expected) > 1 else None
+        tracks[name] = {"started": started, "expected_seconds": seconds}
+    return tracks
+
+
 def _catchup_detail(
     need_image: bool,
     need_audio: bool,
@@ -1133,19 +1175,56 @@ def _render(session: dict, scene_index: int, progress, *, start_clock: bool = Fa
     music_on_card = music_device != "cpu"
     music_after_page = need_music and music_on_card
     told = False
+    opened = False
+    outcome: dict[str, dict] = {}
+    starts = {"image": None, "audio": None, "music": None}
+    walls = {"image": None, "audio": None, "music": None}
+
+    def mark(slot: str) -> None:
+        if starts[slot] is None:
+            starts[slot] = time.monotonic()
+            walls[slot] = time.time()
+
+    def live_tracks() -> dict:
+        page_done_now = not need_image or "image" in outcome
+        audio_done_now = not need_audio or "audio" in outcome
+        music_done_now = not need_music or "music" in outcome
+        return catchup_tracks(
+            page=None if page_done_now else (walls["image"], _media_seconds("image")),
+            narration=None if audio_done_now else (walls["audio"], _media_seconds("voice")),
+            music=None if music_done_now else (walls["music"], _media_seconds("music")),
+        )
+
+    def open_detail() -> str:
+        return _catchup_detail(
+            need_image,
+            need_audio,
+            not need_image or "image" in outcome,
+            not need_audio or "audio" in outcome,
+            need_music,
+            not need_music or "music" in outcome,
+        )
 
     def announce(detail: str) -> None:
         nonlocal told
-        progress("frame", detail, 0, 1, clock=start_clock and not told)
+        if opened:
+            progress(
+                "reading",
+                open_detail(),
+                0,
+                1,
+                visible=True,
+                session_id=session["id"],
+                tracks=live_tracks(),
+            )
+            return
+        progress("frame", detail, 0, 1, clock=start_clock and not told, tracks=live_tracks())
         told = True
 
     if need_image or need_audio or (need_music and not music_after_page):
         announce(_media_detail(need_image, need_audio, need_music and not music_after_page, done=False))
-    outcome: dict[str, dict] = {}
     errors: list[BaseException] = []
     gate = threading.Lock()
-    opened = False
-    starts = {"image": None, "audio": None, "music": None}
 
     def arm_tail() -> None:
         _arm_background(
@@ -1161,7 +1240,18 @@ def _render(session: dict, scene_index: int, progress, *, start_clock: bool = Fa
         nonlocal opened
         with gate:
             outcome[name] = result
-            if name == "image":
+            if result.get("skip"):
+                flag = {"image": "skip_image", "audio": "skip_audio", "music": "skip_music"}[name]
+                key = {"image": "image", "audio": "audio", "music": "music"}[name]
+                panel[flag] = True
+                panel.pop(key, None)
+                if name == "image":
+                    image_engine._discard_partials(image_engine.partial_image_path(image_path))
+                elif name == "music":
+                    music_path.unlink(missing_ok=True)
+                else:
+                    audio_path.unlink(missing_ok=True)
+            elif name == "image":
                 panel["image"] = result["image"]
                 if result.get("seed") is not None:
                     panel["seed"] = result["seed"]
@@ -1186,25 +1276,36 @@ def _render(session: dict, scene_index: int, progress, *, start_clock: bool = Fa
                 hold_music,
                 music_done,
             )
-            if waiting or opened:
+            if waiting:
                 return
+            if not opened:
+                opened = True
+                if not (image_done and audio_done and music_done):
+                    arm_tail()
             if image_done and audio_done and music_done:
                 return
-            opened = True
-            arm_tail()
             progress(
                 "reading",
-                _catchup_detail(need_image, need_audio, image_done, audio_done, need_music, music_done),
+                open_detail(),
                 0,
                 1,
                 visible=True,
                 session_id=session["id"],
+                tracks=live_tracks(),
             )
 
     def remember(name: str, work) -> None:
         try:
             result = work()
+        except proc.CatchupDropped:
+            if name != "music" and name not in outcome:
+                publish(name, {"skip": True})
+            return
         except BaseException as exc:
+            if name != "music" and proc.catchup_dropped() and not proc.cancelled():
+                if name not in outcome:
+                    publish(name, {"skip": True})
+                return
             errors.append(exc)
             # Stop the other worker without marking the scene as a player cancel.
             # A player cancel is the only case the loading screen should stay quiet.
@@ -1214,7 +1315,9 @@ def _render(session: dict, scene_index: int, progress, *, start_clock: bool = Fa
         publish(name, result)
 
     def draw() -> dict:
-        starts["image"] = time.monotonic()
+        mark("image")
+        if proc.catchup_dropped():
+            raise proc.CatchupDropped()
         if image_engine.claim_finished_page(image_path):
             return {"image": relative_image, "seed": panel.get("seed")}
         _raise_if_cancelled()
@@ -1227,7 +1330,9 @@ def _render(session: dict, scene_index: int, progress, *, start_clock: bool = Fa
         return {"image": relative_image, "seed": seed}
 
     def speak() -> dict:
-        starts["audio"] = time.monotonic()
+        mark("audio")
+        if proc.catchup_dropped():
+            raise proc.CatchupDropped()
         if speech_engine.audio_ready(audio_path):
             return {"audio": relative_audio}
         _raise_if_cancelled()
@@ -1259,7 +1364,7 @@ def _render(session: dict, scene_index: int, progress, *, start_clock: bool = Fa
         return {"audio": relative_audio, "narration": scene["prose"]}
 
     def score() -> dict:
-        starts["music"] = time.monotonic()
+        mark("music")
         if speech_engine.audio_ready(music_path) and music_engine.take_is_audible(music_path):
             return {"music": relative_music}
         if music_path.is_file():
@@ -1293,6 +1398,12 @@ def _render(session: dict, scene_index: int, progress, *, start_clock: bool = Fa
         music_done,
     ) and (need_image or need_audio or need_music):
         opened = True
+        if need_image:
+            mark("image")
+        if need_audio:
+            mark("audio")
+        if need_music and not music_after_page:
+            mark("music")
         arm_tail()
         progress(
             "reading",
@@ -1301,6 +1412,7 @@ def _render(session: dict, scene_index: int, progress, *, start_clock: bool = Fa
             1,
             visible=True,
             session_id=session["id"],
+            tracks=live_tracks(),
         )
     def launch(thread_name: str, slot: str, fn) -> threading.Thread:
         return spawn(thread_name, remember, slot, fn)

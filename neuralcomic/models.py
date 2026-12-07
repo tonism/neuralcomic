@@ -791,6 +791,7 @@ _MOE_CACHE: dict[tuple[str, int, int], bool] = {}
 # Older filenames of a seat map to the same id, so a saved list picks up the
 # file and the note that the game now ships.
 _KNOWN_IDS = {
+    # Kept so a saved Falcon row still parses as the retired seat.
     "Falcon-H1-0.5B-Instruct-Q4_K_M.gguf": "falcon-h1-0.5b",
     "granite-4.1-3b-Q3_K_M.gguf": "granite-4.1-3b",
     "LFM2.5-2.6B-Q4_K_M.gguf": "granite-4.1-3b",
@@ -813,6 +814,8 @@ _KNOWN_IDS = {
     "qwen-image-2.1-turbo-Q6_K.gguf": "qwen-image-2.1-turbo",
     "t3_turbo_v1.safetensors": "chatterbox",
 }
+# Seats the game used to ship. A saved row with one of these ids is removed.
+_RETIRED_IDS = {"falcon-h1-0.5b"}
 
 
 def parse_source(text: str) -> tuple[str, str, str]:
@@ -1013,7 +1016,7 @@ def _format_token(token: str) -> str:
 
 
 def _keep_hyphen(left: str, right: str) -> bool:
-    """Keep Falcon-H1 and Qwen-Image. Split a lowercase word or a size off with a space."""
+    """Keep a hyphenated name such as Qwen-Image. Split a lowercase word or a size off with a space."""
     if not left or not right:
         return False
     if left[0].isdigit() or right[0].isdigit() or right.islower():
@@ -1620,7 +1623,8 @@ def _merge_catalog(existing: list, baked: list[dict]) -> list[dict]:
     """Shipped seats come from the catalog. A model the player added stays after them.
 
     A shipped seat is recognized by its parsed id, including an older filename
-    of that same seat. Anything else is the player's and is left in place.
+    of that same seat. A retired seat is dropped. Anything else is the player's
+    and is left in place.
     """
     merged: list[dict] = []
     shipped: set[str] = set()
@@ -1634,6 +1638,8 @@ def _merge_catalog(existing: list, baked: list[dict]) -> list[dict]:
         if not isinstance(entry, dict):
             continue
         ident = seat_id(entry)
+        if ident in _RETIRED_IDS:
+            continue
         if ident is None or ident not in shipped:
             merged.append(entry)
     return merged

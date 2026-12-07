@@ -386,10 +386,12 @@ def _draw_panel(
         _discard_partials(partial)
         raise RuntimeError("The page took too long to draw.") from exc
     written = partial if image_ready(partial) else Path(str(partial) + ".png")
-    if proc.cancelled() or completed.returncode != 0 or not image_ready(written):
+    if proc.catchup_dropped() or proc.cancelled() or completed.returncode != 0 or not image_ready(written):
         output_text = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
         tail = output_text[-4000:]
         _discard_partials(partial)
+        if proc.catchup_dropped():
+            raise proc.CatchupDropped("dropped")
         if proc.cancelled():
             raise RuntimeError("cancelled")
         reason = image_failure(output_text)
@@ -619,6 +621,9 @@ class Resident:
         worker = threading.Thread(target=send, name="sd-request", daemon=True)
         worker.start()
         while worker.is_alive():
+            if proc.catchup_dropped():
+                self._stop_locked()
+                raise proc.CatchupDropped("dropped")
             if proc.cancelled():
                 self._stop_locked()
                 raise RuntimeError("cancelled")

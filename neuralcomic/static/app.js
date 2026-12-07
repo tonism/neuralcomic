@@ -66,6 +66,10 @@ const prose = document.querySelector("#prose");
 const frameWrap = document.querySelector("#frame-wrap");
 const status = document.querySelector("#status");
 const compact = document.querySelector("#compact");
+const catchup = document.querySelector("#catchup");
+const catchPage = document.querySelector("#catch-page");
+const catchNarration = document.querySelector("#catch-narration");
+const catchMusic = document.querySelector("#catch-music");
 const main = document.querySelector("#main");
 const dock = document.querySelector("#dock");
 const decisions = document.querySelector("#decisions");
@@ -96,6 +100,9 @@ const state = {
   remembering: false,
   compactSample: null,
   compactTimer: 0,
+  catchupTimer: 0,
+  catchupJob: null,
+  musicHold: null,
 };
 
 let playToken = 0;
@@ -116,6 +123,7 @@ function showScreen(name) {
   }
   const menu = name === "title" || name === "loading" || name === "stage";
   document.body.classList.toggle("has-menu", menu);
+  if (name !== "stage") paintCatchup(null);
 }
 
 function fadeLine(node, next) {
@@ -903,8 +911,11 @@ function paint(session) {
   }
   for (const panel of pages) {
     const image = document.createElement("img");
-    image.src = mediaUrl(session.id, panel.image);
     image.alt = "Comic page";
+    const reveal = () => image.classList.add("shown");
+    image.addEventListener("load", reveal, { once: true });
+    image.src = mediaUrl(session.id, panel.image);
+    if (image.complete && image.naturalWidth) reveal();
     frameWrap.appendChild(image);
   }
 }
@@ -986,6 +997,113 @@ function paintCompact(active, sample) {
   }
   paintCompactBar();
   if (!state.compactTimer) state.compactTimer = setInterval(paintCompactBar, 200);
+}
+
+function catchupPiece(job, word) {
+  const detail = (job && job.detail) || "";
+  if (!job || job.done || job.error || /ready/i.test(detail)) return false;
+  return new RegExp(word, "i").test(detail);
+}
+
+function paintCatchupBar(meterId, fillId, spinId, track) {
+  const meter = document.querySelector(meterId);
+  const fill = document.querySelector(fillId);
+  const spin = document.querySelector(spinId);
+  const started = Boolean(track && track.started);
+  const known = Boolean(started && track.expected_seconds);
+  if (meter) meter.hidden = started && !known;
+  if (spin) spin.hidden = !started || known;
+  if (!fill) return;
+  if (!known) {
+    fill.style.width = "0%";
+    return;
+  }
+  const width = meterFraction(track.started, track.expected_seconds, false);
+  fill.style.width = `${Math.round(width * 1000) / 10}%`;
+}
+
+function paintCatchupBars() {
+  const job = state.catchupJob;
+  const tracks = (job && job.tracks) || {};
+  paintCatchupBar("#catch-page-meter", "#catch-page-fill", "#catch-page-spin", tracks.page);
+  paintCatchupBar("#catch-narration-meter", "#catch-narration-fill", "#catch-narration-spin", tracks.narration);
+  paintCatchupBar("#catch-music-meter", "#catch-music-fill", "#catch-music-spin", tracks.music);
+}
+
+function pageStillDrawing(job) {
+  if (!catchupPiece(job, "page")) return false;
+  const scene = state.session && currentScene(state.session);
+  const panel = scene && (scene.panels || [])[0];
+  return !(panel && panel.image);
+}
+
+let catchupHide = 0;
+
+function showCatchRow(row, on) {
+  if (!row) return;
+  row.classList.toggle("shown", on);
+  row.setAttribute("aria-hidden", on ? "false" : "true");
+}
+
+function heldMusicTrack() {
+  const held = state.musicHold;
+  if (!held || held.done || held.error) return null;
+  const tracks = held.tracks || {};
+  if (!tracks.music && !/music/i.test(held.detail || "")) return null;
+  return tracks.music || { started: null, expected_seconds: null };
+}
+
+function paintCatchup(job) {
+  if (!job && state.musicHold) {
+    const track = heldMusicTrack();
+    if (!track) {
+      state.musicHold = null;
+    } else {
+      showCatchRow(catchMusic, true);
+      catchup.classList.add("shown");
+      catchup.setAttribute("aria-hidden", "false");
+      const current = state.catchupJob || {};
+      state.catchupJob = {
+        ...current,
+        tracks: { ...(current.tracks || {}), music: track },
+      };
+      paintCatchupBars();
+      if (!state.catchupTimer) state.catchupTimer = setInterval(paintCatchupBars, 200);
+      return;
+    }
+  }
+  const page = pageStillDrawing(job);
+  const narration = catchupPiece(job, "narration");
+  const music = catchupPiece(job, "music") || Boolean(heldMusicTrack());
+  const show = (page || narration || music) && state.screen === "stage";
+  const wasShown = catchup.classList.contains("shown");
+  catchup.classList.toggle("shown", show);
+  catchup.setAttribute("aria-hidden", show ? "false" : "true");
+  if (!show) {
+    clearInterval(state.catchupTimer);
+    state.catchupTimer = 0;
+    state.catchupJob = null;
+    if (wasShown) {
+      const token = ++catchupHide;
+      window.setTimeout(() => {
+        if (token !== catchupHide || catchup.classList.contains("shown")) return;
+        showCatchRow(catchPage, false);
+        showCatchRow(catchNarration, false);
+        showCatchRow(catchMusic, false);
+      }, 700);
+    }
+    return;
+  }
+  catchupHide += 1;
+  showCatchRow(catchPage, page);
+  showCatchRow(catchNarration, narration);
+  showCatchRow(catchMusic, music);
+  const tracks = { ...((job && job.tracks) || {}) };
+  const carried = !catchupPiece(job, "music") && heldMusicTrack();
+  if (carried) tracks.music = carried;
+  state.catchupJob = { ...(job || {}), tracks };
+  paintCatchupBars();
+  if (!state.catchupTimer) state.catchupTimer = setInterval(paintCatchupBars, 200);
 }
 
 function paintCompactBar() {
@@ -1142,6 +1260,7 @@ async function poll(jobId, opening, token = playToken, generation = 0) {
     if (!state.remembering) setDock("working");
   }
   startProgress();
+  paintCatchup(null);
   try {
     while (true) {
       if (playToken !== token) {
@@ -1154,9 +1273,16 @@ async function poll(jobId, opening, token = playToken, generation = 0) {
         throw cancelled();
       }
       if (!owns()) {
+        if (state.musicHold && state.musicHold.id === jobId) state.musicHold = job;
         if (!job.done) {
+          if (state.musicHold && state.musicHold.id === jobId) paintCatchup(null);
           await sleep(700);
           continue;
+        }
+        if (state.musicHold && state.musicHold.id === jobId) {
+          state.musicHold = null;
+          const live = state.job;
+          paintCatchup(live && live.id !== jobId ? live : null);
         }
         if (job.session_id && !job.error) {
           try {
@@ -1180,8 +1306,8 @@ async function poll(jobId, opening, token = playToken, generation = 0) {
       }
       if (!choicesOpen && writing) paintProgress(job);
       const onStage = shown || (!opening && state.screen === "stage");
-      if (choicesOpen && !job.done && !job.error) {
-        /* Choices are up. Narration and music catch up without the bar. */
+      if (choicesOpen && !job.done && !job.error && owns()) {
+        paintCatchup(job);
       } else if (!writing && !job.error) {
         /* Compaction keeps its own corner chip. The scene bar waits. */
       } else if (job.error && !job.done) {
@@ -1236,6 +1362,7 @@ async function poll(jobId, opening, token = playToken, generation = 0) {
           paintLate(workLate, false);
           fadeLine(status, "");
           showDecisions(session);
+          if (owns()) paintCatchup(job);
         }
         if (job.done) {
           state.busy = false;
@@ -1278,6 +1405,7 @@ async function poll(jobId, opening, token = playToken, generation = 0) {
     if (owns()) {
       stopProgress();
       paintProgress(state.job);
+      paintCatchup(null);
     }
   }
 }
@@ -1675,6 +1803,14 @@ async function sendAction(action, options = {}) {
   }
   const generation = ++pollGeneration;
   const folding = state.remembering;
+  if (state.catchupJob && catchMusic && catchMusic.classList.contains("shown")) {
+    state.musicHold = { ...state.catchupJob, id: state.job && state.job.id };
+    showCatchRow(catchPage, false);
+    showCatchRow(catchNarration, false);
+  } else {
+    state.musicHold = null;
+  }
+  paintCatchup(null);
   state.busy = true;
   state.opened = false;
   lockDecisions();
@@ -1969,8 +2105,9 @@ let musicIdle = makeMusicVoice();
 let musicSrc = "";
 let musicPending = "";
 let musicGain = MUSIC_OPEN;
+let musicRest = MUSIC_OPEN;
 let musicFade = 0;
-let musicDuck = 0;
+let musicGainRamp = 0;
 const musicBuffers = new Map();
 document.addEventListener("pointerdown", () => musicGraph(), true);
 document.addEventListener("keydown", () => musicGraph(), true);
@@ -2018,21 +2155,27 @@ function paintMusicGain() {
   }
 }
 
-function setMusicDuck(on) {
-  const target = on ? MUSIC_DUCK : MUSIC_OPEN;
-  const token = musicDuck + 1;
-  musicDuck = token;
+function rampMusicGain(target, ms) {
+  const token = musicGainRamp + 1;
+  musicGainRamp = token;
   const from = musicGain;
   const started = performance.now();
   const step = () => {
-    if (musicDuck !== token) return;
-    const t = Math.min(1, (performance.now() - started) / MUSIC_DUCK_MS);
+    if (musicGainRamp !== token) return;
+    const t = Math.min(1, (performance.now() - started) / Math.max(1, ms));
     const eased = t * t * (3 - 2 * t);
     musicGain = from + (target - from) * eased;
     paintMusicGain();
     if (t < 1) requestAnimationFrame(step);
   };
   requestAnimationFrame(step);
+}
+
+function setMusicDuck(on) {
+  musicRest = on ? MUSIC_DUCK : MUSIC_OPEN;
+  // A clip that has not started yet fades toward this level from silence.
+  if (!musicSrc) return;
+  rampMusicGain(musicRest, MUSIC_DUCK_MS);
 }
 
 function stopVoice(voice) {
@@ -2050,9 +2193,10 @@ function stopVoice(voice) {
 
 function stopMusic() {
   musicFade += 1;
-  musicDuck += 1;
+  musicGainRamp += 1;
   musicSrc = "";
   musicPending = "";
+  musicRest = MUSIC_OPEN;
   musicGain = MUSIC_OPEN;
   for (const slot of [musicLive, musicIdle]) {
     stopVoice(slot);
@@ -2143,12 +2287,17 @@ function handMusic(session) {
   musicPending = next.src;
   loadMusic(next.src).then((buffer) => {
     if (musicFade !== fadeToken) return;
+    if (starting) musicGain = 0;
     musicGraph();
     musicSrc = next.src;
     musicPending = "";
     if (starting) {
+      // The first phrase has nothing under it, so it rises from silence.
+      // Narration already playing holds that rise at the ducked level.
       applyMusicLevel(musicLive, 1);
+      paintMusicGain();
       startVoice(musicLive, buffer, musicCtx.currentTime, 0);
+      rampMusicGain(musicRest, musicBarSeconds(session) * 1000);
       return;
     }
     const outgoing = musicLive;

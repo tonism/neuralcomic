@@ -4,13 +4,42 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Neural Comic</title>
-  <link rel="stylesheet" href="/static/app.css?v=123">
+  <link rel="stylesheet" href="/static/app.css?v=128">
 </head>
 <body>
   <div id="compact" class="compact" aria-hidden="true">
     <span>Compacting</span>
     <div id="compact-meter" class="meter" aria-hidden="true"><div id="compact-fill"></div></div>
     <span id="compact-spin" class="bar-spinner" hidden></span>
+  </div>
+  <div id="catchup" class="catchup" role="status" aria-hidden="true">
+    <div class="catch-row" id="catch-page" aria-hidden="true">
+      <div class="catch-clip">
+        <span>Page</span>
+        <div class="catch-line">
+          <div class="meter" id="catch-page-meter"><div id="catch-page-fill"></div></div>
+          <span id="catch-page-spin" class="bar-spinner" hidden></span>
+        </div>
+      </div>
+    </div>
+    <div class="catch-row" id="catch-narration" aria-hidden="true">
+      <div class="catch-clip">
+        <span>Narration</span>
+        <div class="catch-line">
+          <div class="meter" id="catch-narration-meter"><div id="catch-narration-fill"></div></div>
+          <span id="catch-narration-spin" class="bar-spinner" hidden></span>
+        </div>
+      </div>
+    </div>
+    <div class="catch-row" id="catch-music" aria-hidden="true">
+      <div class="catch-clip">
+        <span>Music</span>
+        <div class="catch-line">
+          <div class="meter" id="catch-music-meter"><div id="catch-music-fill"></div></div>
+          <span id="catch-music-spin" class="bar-spinner" hidden></span>
+        </div>
+      </div>
+    </div>
   </div>
   <div id="model-dock" class="model-dock">
     <div class="model-icons">
@@ -283,6 +312,6 @@
       <button type="submit" class="style-done">Done</button>
     </form>
   </dialog>
-  <script src="/static/app.js?v=173"></script>
+  <script src="/static/app.js?v=182"></script>
 </body>
 </html>

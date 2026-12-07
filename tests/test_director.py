@@ -712,14 +712,14 @@ class MediaTests(unittest.TestCase):
                 "theme": "a quiet dock",
                 "updated": "2026-11-01T09:00:00+00:00",
                 "scenes": [{}, {}],
-                "models": {"voice": "Kokoro", "text": "Falcon-H1 0.5B", "image": ""},
+                "models": {"voice": "Kokoro", "text": "Granite 4.1 3B", "image": ""},
             }
         )
         self.assertEqual(row["scenes"], 2)
         self.assertEqual(
             row["models"],
             [
-                {"role": "Story", "name": "Falcon-H1 0.5B"},
+                {"role": "Story", "name": "Granite 4.1 3B"},
                 {"role": "Voice", "name": "Kokoro"},
             ],
         )
