@@ -1642,8 +1642,8 @@ def _publish_fetch() -> None:
     waiting = [job for job in jobs if job["state"] in {"waiting", "active"}]
     config.library._set(
         downloading=bool(waiting),
-        error=failed is not None and not waiting,
-        message="" if waiting else (failed["message"] if failed else ""),
+        error=failed is not None,
+        message=failed["message"] if failed else "",
         label=(active or failed or {}).get("message") or "",
         received=active["received"] if active else 0,
         total=active["total"] if active else 0,
@@ -1814,31 +1814,33 @@ def _drain_downloads() -> None:
         except Exception as exc:
             log.exception("model download failed")
             message = str(exc).strip() or "The download failed."
-            if not message.endswith("Try again.") and "neuralcomic.log" not in message:
+            own_line = isinstance(exc, RuntimeError) and "\n" not in message and len(message) <= 180
+            if not own_line and not message.endswith("Try again.") and "neuralcomic.log" not in message:
                 message = f"Could not download {name}. See neuralcomic.log."
             with _fetch_guard:
                 current = _fetch_progress.get(key)
                 if current is not None:
                     current["state"] = "error"
                     current["message"] = message
-                for other in list(_fetch_order):
-                    if (_fetch_progress.get(other) or {}).get("state") == "waiting":
-                        _fetch_order.remove(other)
-                        _fetch_progress.pop(other, None)
                 _fetch_cancel.discard(key)
-                _fetch_running = False
                 _publish_fetch()
-            return
+            continue
         with _fetch_guard:
             _fetch_cancel.discard(key)
             current = _fetch_progress.get(key)
             if current is not None and current.get("state") == "active":
                 current["state"] = "done"
             finished = [item for item in _fetch_order if (_fetch_progress.get(item) or {}).get("state") == "done"]
+            device = str((current or {}).get("device") or "")
             for item in finished:
                 _fetch_order.remove(item)
                 _fetch_progress.pop(item, None)
             _publish_fetch()
+        if device:
+            try:
+                select(role, model_id, device)
+            except Exception as exc:
+                log.info("downloaded %s stayed unselected: %s", model_id, exc)
 
 
 def run_model_downloads(options: list) -> None:
@@ -1891,8 +1893,11 @@ def start_downloads(picks: list[tuple[str, str]]) -> dict:
     if not picks:
         raise ValueError("That model is not in the list.")
     chosen = []
+    already = []
     seen = set()
-    for role, model_id in picks:
+    for pick in picks:
+        role, model_id, *rest = pick
+        device = str(rest[0] or "") if rest else ""
         options = _by_id(role)
         if model_id not in options:
             raise ValueError("That model is not in the list.")
@@ -1902,15 +1907,22 @@ def start_downloads(picks: list[tuple[str, str]]) -> dict:
         option = options[model_id]
         refused = _reject_download(option)
         if refused == "Already on this PC.":
+            if device:
+                already.append((role, model_id, device))
             continue
         if refused:
             raise ValueError(refused)
-        chosen.append(option)
+        chosen.append((option, device))
+    for role, model_id, device in already:
+        try:
+            select(role, model_id, device)
+        except Exception as exc:
+            log.info("downloaded %s stayed unselected: %s", model_id, exc)
     if not chosen:
         return snapshot()
     start_thread = False
     with _fetch_guard:
-        for option in chosen:
+        for option, device in chosen:
             key = (option.role, option.id)
             current = _fetch_progress.get(key) or {}
             if current.get("state") in {"waiting", "active"}:
@@ -1920,6 +1932,7 @@ def start_downloads(picks: list[tuple[str, str]]) -> dict:
                 "received": 0,
                 "total": planned_download_bytes([option]),
                 "message": "",
+                "device": device,
             }
             if key not in _fetch_order:
                 _fetch_order.append(key)
@@ -1932,7 +1945,7 @@ def start_downloads(picks: list[tuple[str, str]]) -> dict:
             start_thread = True
     if start_thread:
         threading.Thread(target=_drain_downloads, name="neuralcomic-model", daemon=True).start()
-    log.info("download requested for %s", ", ".join(option.id for option in chosen))
+    log.info("download requested for %s", ", ".join(option.id for option, _device in chosen))
     return snapshot()
 
 

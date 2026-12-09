@@ -60,6 +60,7 @@ class StayBody(BaseModel):
 class DownloadPick(BaseModel):
     role: str
     model: str
+    device: str = ""
 
 
 class DownloadBody(BaseModel):
@@ -302,6 +303,10 @@ def health() -> dict:
         "machine": machine,
         "download": fetch["message"] or None,
         "downloading": downloading,
+        "download_label": fetch.get("label") or "",
+        "download_received": int(fetch.get("received") or 0),
+        "download_total": int(fetch.get("total") or 0),
+        "download_role": fetch.get("role") or "",
         "version": __version__,
     }
 
@@ -495,7 +500,7 @@ def runtime_download(body: DownloadBody) -> dict:
     if pipeline.turn_busy():
         raise HTTPException(409, "A scene is already being made.")
     try:
-        picks = [(item.role, item.model) for item in body.models] if body.models else [(body.role, body.model)]
+        picks = [(item.role, item.model, item.device) for item in body.models] if body.models else [(body.role, body.model)]
         return runtime_models.start_downloads(picks)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

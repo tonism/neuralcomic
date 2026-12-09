@@ -15,7 +15,6 @@ loads it, writes one take, and exits.
 from __future__ import annotations
 
 import array
-import hashlib
 import json
 import math
 import os
@@ -287,26 +286,6 @@ _CPP_FILES = (
     "ggml-cpu-cannonlake.dll",
     "ggml-cpu-cascadelake.dll",
 )
-# The folder tools.json ships. A player who changes that link is not asked
-# for hashes, and a different folder is not checked.
-_CPP_PIN_BASE = "https://www.serveurperso.com/temp/acestep.cpp-win64/build/Release/"
-_CPP_SHA256 = {
-    "ace-lm.exe": "8d896dd7134a903fd51bacd85649933fbbabf3f767bd5ad6f5cd6dfff853af63",
-    "ace-synth.exe": "086bd633c81512961468e781371265f82b6c951ca19253403275536475db4c2b",
-    "ggml.dll": "602b4f20dbf3e83814913f62904c8a727c37b87ad76325032f9aa537f7ad1766",
-    "ggml-base.dll": "ebfe12bfc2df7e71add1bb7f520785e1da5bacbc0246e6c08f7af1bf2921f24d",
-    "ggml-cuda.dll": "95f1907ffbe5f61152afc688a147837fabed33b172e01100aeef04d500971250",
-    "ggml-vulkan.dll": "c7c71852bb03f49e27be3e914c611d5abaa61572831a7fee8b0c688613eceb4d",
-    "ggml-cpu-x64.dll": "a7c9bad77da4962adec62092a8fb8230fa8da0dcff2cb34dc17bd854f7b8c559",
-    "ggml-cpu-sse42.dll": "2d2dd494eb3e0842abf634f1d39e6074bb96abb0778e0fddd22ed594a141ce5d",
-    "ggml-cpu-sandybridge.dll": "c042e3b1b839adedadeead8beb94008178b6cc58d6a2dce3f3030ea672c5f8f1",
-    "ggml-cpu-haswell.dll": "f9f704a6ef4b1151773c704aa450cd2dc7cb4fb265b07c6c8107a7827b506bd6",
-    "ggml-cpu-alderlake.dll": "833e2dfe8fe560e8ac99e53e10b1968b18d3b20d46b1fb30520519bc859fc3cc",
-    "ggml-cpu-skylakex.dll": "29f216b62e4c6721dc1f3f9e03ff6f8937158e6fe7c448ef7b4e24b21abb4f1a",
-    "ggml-cpu-icelake.dll": "688264a29e957b3a4685026bed44e546b4592f7e2d9d9d6b60b43defaa9d2365",
-    "ggml-cpu-cannonlake.dll": "8ae176f77b859907ce86045cf909070a92995e8707c0b449266858a406bd2ba2",
-    "ggml-cpu-cascadelake.dll": "87812bde1ba355ec5df2e1bdae6d624419caf6cbc67437594a07184939c3230d",
-}
 
 
 def gguf_request(caption: str, seconds: float, bpm: int, seed: int | None = None) -> dict:
@@ -351,24 +330,6 @@ def _cpp_present(path: Path) -> bool:
     return path.stat().st_size >= minimum
 
 
-def runner_sha256(base: str, name: str) -> str:
-    """Hash for a file in the shipped runner folder. Another folder has none."""
-    if str(base).rstrip("/") != _CPP_PIN_BASE.rstrip("/"):
-        return ""
-    return _CPP_SHA256.get(name, "")
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while True:
-            block = handle.read(8 * 1024 * 1024)
-            if not block:
-                break
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def _cpp_base() -> str:
     """The Q4 runner. tools.json names the folder, so a player can change the link."""
     from neuralcomic import config
@@ -391,7 +352,11 @@ def missing_runner_bytes() -> int:
 
 
 def ensure_ace_cpp(on_progress=None, should_stop=None) -> Path:
-    """The small runner. It arrives with the Q4 model, not on first launch."""
+    """The small runner. It arrives with the Q4 model, not on first launch.
+
+    That folder is replaced in place, so a hash saved in the game would
+    reject a working runner until the game itself shipped again.
+    """
     folder = ace_cpp_dir()
     folder.mkdir(parents=True, exist_ok=True)
     from neuralcomic.models import DownloadCancelled, download_file
@@ -401,8 +366,7 @@ def ensure_ace_cpp(on_progress=None, should_stop=None) -> Path:
         if should_stop and should_stop():
             raise DownloadCancelled()
         dest = folder / name
-        digest = runner_sha256(base, name)
-        if _cpp_present(dest) and (not digest or _file_sha256(dest) == digest):
+        if _cpp_present(dest):
             continue
         dest.unlink(missing_ok=True)
 
@@ -410,7 +374,7 @@ def ensure_ace_cpp(on_progress=None, should_stop=None) -> Path:
             if _report is not None:
                 _report("Music tool", received, total)
 
-        download_file(base + name, dest, on_progress=forward, should_stop=should_stop, sha256=digest)
+        download_file(base + name, dest, on_progress=forward, should_stop=should_stop)
         if not _cpp_present(dest):
             dest.unlink(missing_ok=True)
             raise RuntimeError("The music runner did not download. Try again.")

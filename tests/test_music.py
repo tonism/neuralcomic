@@ -4,8 +4,10 @@ import unittest
 import wave
 from pathlib import Path
 
+from unittest.mock import patch
+
 from neuralcomic.engines.music import (
-    runner_sha256,
+    _CPP_FILES,
     LOOP_BPM,
     ace_dit,
     ace_kind,
@@ -156,9 +158,24 @@ class LoopTests(unittest.TestCase):
             self.assertFalse(take_is_audible(Path(folder) / "click.wav"))
             self.assertTrue(take_is_audible(loud))
 
-    def test_the_shipped_runner_is_pinned_and_another_folder_is_not(self):
-        pinned = "https://www.serveurperso.com/temp/acestep.cpp-win64/build/Release/"
-        digest = runner_sha256(pinned, "ace-lm.exe")
-        self.assertEqual(len(digest), 64)
-        self.assertEqual(runner_sha256(pinned + "/", "ace-lm.exe"), digest)
-        self.assertEqual(runner_sha256("https://example.com/runner/", "ace-lm.exe"), "")
+    def test_the_runner_download_does_not_require_a_hash(self):
+        from neuralcomic.engines.music import ensure_ace_cpp
+
+        calls = []
+
+        def fake_download(url, dest, on_progress=None, should_stop=None, sha256=""):
+            calls.append(sha256)
+            size = 50_000_000 if dest.name == "ggml-cuda.dll" else 20_000
+            with dest.open("wb") as handle:
+                handle.seek(size - 1)
+                handle.write(b"x")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch("neuralcomic.engines.music.ace_cpp_dir", return_value=root), \
+                 patch("neuralcomic.engines.music._cpp_base", return_value="https://example.com/runner/"), \
+                 patch("neuralcomic.models.download_file", side_effect=fake_download):
+                ensure_ace_cpp()
+                self.assertEqual(calls, [""] * len(_CPP_FILES))
+                ensure_ace_cpp()
+                self.assertEqual(len(calls), len(_CPP_FILES))

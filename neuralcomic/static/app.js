@@ -97,6 +97,7 @@ const state = {
   themeTicket: 0,
   trouble: null,
   playable: false,
+  downloading: false,
   remembering: false,
   compactSample: null,
   compactTimer: 0,
@@ -470,8 +471,11 @@ function fillThemes(themes) {
       title.className = "theme-name";
       title.textContent = name;
       button.appendChild(title);
-      button.disabled = !state.playable;
-      button.addEventListener("click", () => startTheme(name, { styles: themeStyles(themeByName.get(name)) }));
+      button.disabled = state.busy;
+      button.addEventListener("click", () => {
+        if (blockedPlay()) return;
+        startTheme(name, { styles: themeStyles(themeByName.get(name)) });
+      });
       const info = document.createElement("button");
       info.type = "button";
       info.className = "icon-button theme-info";
@@ -549,10 +553,32 @@ async function rollThemes() {
 
 function healthLines(body) {
   const lines = [];
+  const seat = { text: "story model", image: "art model", voice: "voice", music: "music" };
+  if (body.downloading) {
+    const name = seat[body.download_role] || "model";
+    const total = Number(body.download_total) || 0;
+    const received = Number(body.download_received) || 0;
+    const amount = total ? ` · ${formatBytes(received)} of ${formatBytes(total)}` : "";
+    lines.push(`Downloading the ${name}${amount}`);
+  }
   if (body.download) lines.push(body.download);
-  if (body.missing && body.missing.length && !body.downloading) {
-    lines.push("Download these from the model menu:");
-    body.missing.forEach((item) => lines.push("• " + item));
+  const bare = { "story model": "text", "art model": "image", voice: "voice", music: "music" };
+  const downloads = [];
+  const choices = [];
+  (body.missing || []).forEach((item) => {
+    const roleId = bare[item];
+    const role = roleId && modelState && (modelState.roles || []).find((entry) => entry.id === roleId);
+    const onDisk = role && role.models.some((model) => model.present && !model.needs_tool);
+    if (onDisk) choices.push(item);
+    else downloads.push(item);
+  });
+  if (downloads.length && !body.downloading) {
+    lines.push("These still need to be downloaded:");
+    downloads.forEach((item) => lines.push("• " + item));
+  }
+  if (choices.length && !body.downloading) {
+    const phrase = choices.map((item) => `${item === "art model" ? "an" : "a"} ${item}`);
+    lines.push(`Choose ${nameList(phrase)}.`);
   }
   if (body.machine && body.machine.length) {
     lines.push("This PC is missing:");
@@ -583,11 +609,12 @@ async function refreshHealth() {
   const story = storyOnDisk();
   const lines = healthLines(body);
   state.playable = Boolean(body.ok) && story;
-  begin.disabled = state.busy || !state.playable;
+  state.downloading = Boolean(body.downloading);
+  begin.disabled = state.busy;
   promptButtons.forEach((button) => {
-    button.disabled = !state.playable;
+    button.disabled = state.busy;
   });
-  const showLines = story && !state.playable && lines;
+  const showLines = !state.playable && lines && (story || body.downloading || (body.missing && body.missing.length));
   health.hidden = !showLines;
   health.textContent = showLines ? lines : "";
   if (!body.ok && (body.downloading || (body.missing && body.missing.length))) {
@@ -1878,6 +1905,7 @@ async function finishScene(options = {}) {
 
 themeForm.addEventListener("submit", (event) => {
   event.preventDefault();
+  if (blockedPlay()) return;
   startTheme(themeInput.value, { styles: formStyles() });
 });
 
@@ -3266,9 +3294,8 @@ function paintTitleGate() {
     state.worldsStarted = false;
     lede.textContent = "Choose a story model.";
     setThemeStatus("");
-    begin.disabled = true;
+    begin.disabled = state.busy;
     reroll.hidden = true;
-    health.hidden = true;
     if (!state.storyPrompted) {
       state.storyPrompted = true;
       modelDock.classList.add("open");
@@ -3276,6 +3303,7 @@ function paintTitleGate() {
       paintModelTips();
       paintModelMenu();
     }
+    refreshHealth().catch(() => {});
     return;
   }
   lede.textContent = "Choose a world";
@@ -4015,6 +4043,25 @@ function openMissing(picks) {
   paintAsk();
 }
 
+function showDownloads() {
+  if (!modelDock.classList.contains("open")) {
+    modelDock.classList.add("open");
+    beginMemoryWatch();
+  }
+  paintModelMenu();
+}
+
+function blockedPlay() {
+  if (state.playable || state.busy || state.screen !== "title") return false;
+  const fetching = state.downloading || (modelState && modelState.fetch && modelState.fetch.downloading);
+  const missing = missingPicks();
+  if (!fetching && !missing.length) return false;
+  showDownloads();
+  if (fetching) return true;
+  openMissing(missing);
+  return true;
+}
+
 function beginWorlds() {
   let running = false;
   return () => {
@@ -4023,7 +4070,7 @@ function beginWorlds() {
     const pick = draftPick("text");
     if (!pick || !pick.model.present || pick.model.needs_tool) return;
     const job = fetchJob("text", pick.model.id);
-    if (job && (job.state === "waiting" || job.state === "active" || job.state === "error")) return;
+    if (job && (job.state === "waiting" || job.state === "active")) return;
     running = true;
     startWorlds(pick).catch(() => {
       running = false;
@@ -4074,7 +4121,11 @@ async function watchDownload() {
       if (!modelAsk.hidden) paintAsk();
       imagine();
     }
+    modelState = await getJson("/api/runtime");
+    paintModelTips();
+    if (modelDock.classList.contains("open")) paintModelMenu();
     const pending = pendingDownload;
+    if (pending) await keepFinishedDownloads(pending);
     if (pending && pending.play && !pendingStill().length) {
       closeAsk();
       await applyChoice(modelConfirm);
@@ -4094,6 +4145,18 @@ async function watchDownload() {
     modelNote.textContent = error.message;
   } finally {
     watchingDownload = false;
+  }
+}
+
+async function keepFinishedDownloads(pending) {
+  for (const item of pending.items || []) {
+    const model = findModel(item.role, item.id);
+    const deviceId = item.device && item.device.id;
+    const device = model && deviceId && model.devices.find((slot) => slot.id === deviceId);
+    if (!model || !model.present || model.needs_tool || !device || !device.ok) continue;
+    const saved = modelBaseline && modelBaseline[item.role];
+    if (saved && saved.id === item.id && saved.device === deviceId) continue;
+    await chooseReady(item.role, item.id, deviceId);
   }
 }
 
@@ -4409,7 +4472,11 @@ modelAskYes.addEventListener("click", async () => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        models: pendingDownload.items.map((item) => ({ role: item.role, model: item.id })),
+        models: pendingDownload.items.map((item) => ({
+          role: item.role,
+          model: item.id,
+          device: (item.device && item.device.id) || "",
+        })),
       }),
     });
     hideAsk();

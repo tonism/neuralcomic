@@ -596,6 +596,113 @@ class ModelConfigTests(unittest.TestCase):
             runtime_models._fetch_running = False
             config.library._set(downloading=False, error=False, message="", received=0, total=0, models=[], jobs=[])
 
+    def test_a_failed_download_leaves_the_next_model_running(self):
+        first = threading.Event()
+        release = threading.Event()
+        seen = []
+
+        def slow(entry, on_progress, should_stop=None):
+            seen.append(entry.id)
+            if entry.id == "one":
+                first.set()
+                self.assertTrue(release.wait(5))
+                raise RuntimeError("checksum mismatch for ace-lm.exe")
+            return None
+
+        one = SimpleNamespace(
+            id="one", role="text", name="One", engine="sd", present=False, downloadable=True,
+            missing_files=lambda: [],
+        )
+        two = SimpleNamespace(
+            id="two", role="image", name="Two", engine="sd", present=False, downloadable=True,
+            missing_files=lambda: [],
+        )
+
+        def by_id(role):
+            if role == "text":
+                return {"one": one}
+            if role == "image":
+                return {"two": two}
+            return {}
+
+        runtime_models._fetch_order.clear()
+        runtime_models._fetch_progress.clear()
+        runtime_models._fetch_cancel.clear()
+        runtime_models._fetch_running = False
+        config.library._set(downloading=False, error=False, message="", received=0, total=0, models=[], jobs=[])
+        try:
+            with patch("neuralcomic.runtime_models._by_id", side_effect=by_id), \
+                 patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True), \
+                 patch("neuralcomic.runtime_models.select") as chosen, \
+                 patch.object(config.library, "download_model_files", side_effect=slow):
+                runtime_models.start_downloads([("text", "one", "gpu"), ("image", "two", "hybrid")])
+                self.assertTrue(first.wait(3))
+                release.set()
+                quiet = threading.Event()
+                for _ in range(40):
+                    status = config.library.status()
+                    if not status["downloading"] and "two" in seen and chosen.called:
+                        break
+                    quiet.wait(0.05)
+                self.assertEqual(seen, ["one", "two"])
+                jobs = {job["model"]: job["state"] for job in config.library.status()["jobs"]}
+                self.assertEqual(jobs.get("one"), "error")
+                self.assertNotIn("two", jobs)
+                self.assertTrue(config.library.status()["error"])
+                self.assertIn("checksum mismatch", config.library.status()["message"])
+                chosen.assert_called_once_with("image", "two", "hybrid")
+        finally:
+            release.set()
+            runtime_models._fetch_order.clear()
+            runtime_models._fetch_progress.clear()
+            runtime_models._fetch_cancel.clear()
+            runtime_models._fetch_running = False
+            config.library._set(downloading=False, error=False, message="", received=0, total=0, models=[], jobs=[])
+
+    def test_a_model_already_on_disk_is_selected_with_the_one_still_downloading(self):
+        one = SimpleNamespace(
+            id="one", role="image", name="One", engine="sd", present=True, downloadable=True,
+            missing_files=lambda: [],
+        )
+        two = SimpleNamespace(
+            id="two", role="music", name="Two", engine="sd", present=False, downloadable=True,
+            missing_files=lambda: [],
+        )
+
+        def by_id(role):
+            if role == "image":
+                return {"one": one}
+            if role == "music":
+                return {"two": two}
+            return {}
+
+        runtime_models._fetch_order.clear()
+        runtime_models._fetch_progress.clear()
+        runtime_models._fetch_cancel.clear()
+        runtime_models._fetch_running = False
+        config.library._set(downloading=False, error=False, message="", received=0, total=0, models=[], jobs=[])
+        try:
+            with patch("neuralcomic.runtime_models._by_id", side_effect=by_id), \
+                 patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True), \
+                 patch("neuralcomic.runtime_models.select") as chosen, \
+                 patch.object(config.library, "download_model_files", return_value=None):
+                runtime_models.start_downloads([("image", "one", "gpu"), ("music", "two", "cpu")])
+                chosen.assert_any_call("image", "one", "gpu")
+                quiet = threading.Event()
+                for _ in range(40):
+                    status = config.library.status()
+                    if not status["downloading"] and any(call.args == ("music", "two", "cpu") for call in chosen.call_args_list):
+                        break
+                    quiet.wait(0.05)
+                self.assertIn(("music", "two", "cpu"), [call.args for call in chosen.call_args_list])
+                self.assertFalse(config.library.status()["downloading"])
+        finally:
+            runtime_models._fetch_order.clear()
+            runtime_models._fetch_progress.clear()
+            runtime_models._fetch_cancel.clear()
+            runtime_models._fetch_running = False
+            config.library._set(downloading=False, error=False, message="", received=0, total=0, models=[], jobs=[])
+
     def test_cancelling_a_waiting_model_leaves_the_one_already_running(self):
         from neuralcomic.models import DownloadCancelled
 
