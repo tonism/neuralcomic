@@ -17,6 +17,15 @@ from neuralcomic import config
 
 MAX_PANELS = 10
 
+# The sentence a story model gets when its catalog row does not name one.
+# It stays ahead of the JSON shape, out of the end of the turn, which is
+# where the smallest model reads the three choices. A shorter line, when a
+# model has one, is swapped into this same place.
+LORE_SPEND = (
+    "In the prose, one fact from the lore that is still true "
+    "changes what this scene costs or reveals."
+)
+
 _STRING = {"type": "string"}
 _PHRASES = {"type": "array", "items": {"type": "string"}}
 
@@ -154,6 +163,8 @@ hold keeps the loop already playing when the scene stays at the same energy. Pre
 lean when the action rises or falls. cue is one short line: harder, quieter, brighter, sparser, heavier. music_theme is empty.
 break when the place or the situation has truly changed. cue is one short line of how that same music leans. music_theme stays empty.
 The opening scene is break.
+
+In the prose, one fact from the lore that is still true changes what this scene costs or reveals.
 
 Reply with one JSON object and no other text. Shape:
 {"prose":"...","page":"...","choices":["...","...","..."],"ended":false,"fresh_page":false,"state_add":[],"state_remove":[],"music":"hold","cue":"","music_theme":""}
@@ -802,6 +813,20 @@ def parse_styles(data: dict[str, Any], needed: list[str]) -> dict[str, Any]:
             raise ValueError(f"styles are missing {key}")
         parsed[key] = value
     return parsed
+
+
+def with_line(messages: list[dict[str, str]], line: str) -> list[dict[str, str]]:
+    """Use this story model's sentence in place of the shared one.
+
+    A blank line keeps the shared sentence. The user turn is left alone.
+    """
+    text = line.strip()
+    if not text or text == LORE_SPEND:
+        return messages
+    copied = [dict(item) for item in messages]
+    if copied and copied[0].get("role") == "system":
+        copied[0]["content"] = copied[0]["content"].replace(LORE_SPEND, text)
+    return copied
 
 
 def with_remind(messages: list[dict[str, str]], theme: str, writing: str = "") -> list[dict[str, str]]:

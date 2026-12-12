@@ -6,7 +6,7 @@ This repository is the source. It does not contain the game executable, the down
 
 ## Play
 
-You need Windows, a current NVIDIA driver, and the Microsoft WebView2 runtime. WebView2 is already on most Windows 10 and 11 PCs.
+You need Windows, a current NVIDIA driver, and the Microsoft WebView2 runtime. WebView2 is already on most Windows 10 and 11 PCs. A PC with 6 GB of memory can play.
 
 From a source checkout:
 

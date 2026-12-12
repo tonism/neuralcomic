@@ -354,6 +354,7 @@ def _synthesize_supertonic(text: str, output: Path) -> None:
         f"--sid={config.SUPERTONIC_SID}",
         "--lang=en",
         f"--num-steps={config.SUPERTONIC_STEPS}",
+        f"--speed={config.SUPERTONIC_SPEED}",
         f"--output-filename={partial}",
         spoken,
     ]

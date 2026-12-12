@@ -42,6 +42,37 @@ class TextQueueTests(unittest.TestCase):
         offer.assert_not_called()
         self.assertIsNone(pipeline.queued_text())
 
+    def test_asking_for_worlds_starts_them_when_the_story_model_is_already_chosen(self):
+        option = type("Option", (), {"present": True})()
+        with (
+            patch.object(pipeline.runtime_models, "active", return_value=option),
+            patch.object(pipeline, "turn_busy", return_value=False),
+            patch.object(pipeline, "offer_themes") as offer,
+            patch.object(pipeline, "_resume_styles"),
+        ):
+            pipeline.theme_status()
+        offer.assert_called_once()
+
+    def test_asking_for_worlds_waits_until_a_story_model_is_on_disk(self):
+        missing = type("Option", (), {"present": False})()
+        with (
+            patch.object(pipeline.runtime_models, "active", return_value=missing),
+            patch.object(pipeline, "turn_busy", return_value=False),
+            patch.object(pipeline, "offer_themes") as offer,
+            patch.object(pipeline, "_resume_styles"),
+        ):
+            pipeline.theme_status()
+        offer.assert_not_called()
+
+        with (
+            patch.object(pipeline.runtime_models, "active", side_effect=KeyError),
+            patch.object(pipeline, "turn_busy", return_value=False),
+            patch.object(pipeline, "offer_themes") as offer,
+            patch.object(pipeline, "_resume_styles"),
+        ):
+            pipeline.theme_status()
+        offer.assert_not_called()
+
     def test_a_repeated_scene_is_sent_back_once_and_then_kept(self):
         prose = (
             "The corridor stretches in a dead end and the walls are cracked like concrete. "

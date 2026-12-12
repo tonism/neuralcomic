@@ -28,7 +28,7 @@ _USER_AGENT = f"neuralcomic/{__version__}"
 
 ROLES = ("text", "image", "voice", "music")
 # Named files for path lookups. The player starts with nothing selected.
-DEFAULT_IDS = {"text": "qwen36-35b", "image": "z-image-turbo", "voice": "supertonic", "music": "ace-step"}
+DEFAULT_IDS = {"text": "qwen4-35b", "image": "z-image-turbo", "voice": "supertonic", "music": "ace-step"}
 _REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _REVISION = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 _MIN_WEIGHT = 1_000_000
@@ -405,6 +405,9 @@ class ModelFile:
     revision: str
     sha256: str
     expected: int
+    # A table that stays on disk, such as Qwen4's n-gram file, is not part of
+    # the working set the card is asked to hold.
+    resident: bool = True
 
     def ready(self) -> bool:
         return file_ready(self.path, self.expected)
@@ -437,6 +440,7 @@ class CatalogModel:
     flags: tuple[str, ...] = ()
     sampler: str = "euler"
     splits: bool = True
+    line: str = ""
 
     @property
     def moe(self) -> bool:
@@ -555,11 +559,12 @@ class CatalogModel:
             if self.engine == "espeak":
                 return sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
             return (root / "model.int8.onnx").stat().st_size
+        held = [item for item in self.files if item.resident]
         if self.weights_ready():
-            return sum(item.path.stat().st_size for item in self.files)
+            return sum(item.path.stat().st_size for item in held)
         if not self.files:
             return self.expected
-        parts = [self._known_bytes(item) for item in self.files]
+        parts = [self._known_bytes(item) for item in held]
         if any(part <= 0 for part in parts):
             return 0
         return sum(parts)
@@ -801,6 +806,7 @@ _KNOWN_IDS = {
     "Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf": "qwen36-35b",
     "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf": "qwen36-35b",
     "Qwen3.6-35B-A3B-UD-IQ1_M.gguf": "qwen36-35b",
+    "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": "qwen4-35b",
     "flux-2-klein-4b-Q8_0.gguf": "flux2-klein",
     "flux-2-klein-4b-Q4_K_M.gguf": "flux2-klein",
     "flux-3-image-klein-UD-Q4_K_XL.gguf": "flux3-klein",
@@ -815,7 +821,7 @@ _KNOWN_IDS = {
     "t3_turbo_v1.safetensors": "chatterbox",
 }
 # Seats the game used to ship. A saved row with one of these ids is removed.
-_RETIRED_IDS = {"falcon-h1-0.5b"}
+_RETIRED_IDS = {"falcon-h1-0.5b", "qwen36-35b"}
 
 
 def parse_source(text: str) -> tuple[str, str, str]:
@@ -1019,7 +1025,7 @@ def _keep_hyphen(left: str, right: str) -> bool:
     """Keep a hyphenated name such as Qwen-Image. Split a lowercase word or a size off with a space."""
     if not left or not right:
         return False
-    if left[0].isdigit() or right[0].isdigit() or right.islower():
+    if left[0].isdigit() or right[0].isdigit() or right.islower() or right.isupper():
         return False
     if len(right) == 1 and right.isalpha():
         return False
@@ -1178,6 +1184,7 @@ def _model_from(role: str, entry: dict, root: Path) -> CatalogModel:
         remind=_remind(entry),
         draft=_draft(entry),
         ngram=_ngram(entry),
+        line=_line(entry),
     )
 
 
@@ -1191,6 +1198,11 @@ def _ngram(entry: dict) -> bool:
     if isinstance(value, str):
         return value.strip().casefold() in {"1", "true", "yes"}
     return bool(value)
+
+
+def _line(entry: dict) -> str:
+    """A shorter director sentence for this seat. Blank keeps the shared one."""
+    return str(entry.get("line") or "").strip()
 
 
 def _remind(entry: dict) -> bool:
@@ -1480,6 +1492,11 @@ def _entry_model(entry: dict, root: Path) -> CatalogModel:
     if not filename:
         raise ValueError(f"{repo} needs a filename")
     files = [_file_from_source(f"{repo}@{revision}/{filename}", "text", root)]
+    ple = str(entry.get("ple") or "").strip()
+    if ple:
+        table = _file_from_source(ple, "text", root)
+        table.resident = False
+        files.append(table)
     model_id = _model_id(repo, filename)
     label = str(entry.get("name") or "").strip()
     return CatalogModel(
@@ -1502,6 +1519,7 @@ def _entry_model(entry: dict, root: Path) -> CatalogModel:
         draft=_draft(entry),
         ngram=_ngram(entry),
         label=label,
+        line=_line(entry),
     )
 
 
@@ -1592,8 +1610,14 @@ def _public_entry(entry: dict) -> dict:
         ordered["remind"] = True
     if entry.get("ngram"):
         ordered["ngram"] = True
+    line = str(entry.get("line") or "").strip()
+    if line:
+        ordered["line"] = line
     if entry.get("draft"):
         ordered["draft"] = int(entry["draft"])
+    ple = str(entry.get("ple") or "").strip()
+    if ple:
+        ordered["ple"] = ple
     return ordered
 
 
@@ -2052,6 +2076,130 @@ class _RangesRefused(Exception):
     """This server sent the whole file when asked for a byte range."""
 
 
+_owned_xet_cache: Path | None = None
+
+
+def _prepare_xet_cache() -> None:
+    """Keep Xet chunks beside the game, unless the player already chose a folder."""
+    global _owned_xet_cache
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    if os.environ.get("HF_XET_CACHE"):
+        return
+    from neuralcomic import config
+
+    folder = config.VENDOR / "hf-xet"
+    folder.mkdir(parents=True, exist_ok=True)
+    os.environ["HF_XET_CACHE"] = str(folder)
+    _owned_xet_cache = folder
+
+
+def _clear_owned_xet_cache() -> None:
+    """The finished file is the copy that stays. Chunks are only for the transfer."""
+    if _owned_xet_cache is None or not _owned_xet_cache.is_dir():
+        return
+    shutil.rmtree(_owned_xet_cache, ignore_errors=True)
+    _owned_xet_cache.mkdir(parents=True, exist_ok=True)
+
+
+def _download_huggingface(
+    url: str,
+    dest: Path,
+    on_progress: Callable[[int, int], None] | None,
+    should_stop: Callable[[], bool] | None,
+    expected: str,
+) -> bool:
+    """Fetch one Hugging Face file through their client.
+
+    The client uses Xet when the repo stores the file that way, and ordinary
+    HTTP when it does not. A passed-in HTTP client, or any other host, stays
+    on the game's own downloader. Returns False when this URL is not handled.
+    """
+    match = _HF_RESOLVE.match((url or "").strip().split("?", 1)[0])
+    if match is None:
+        return False
+    from urllib.parse import unquote
+
+    _prepare_xet_cache()
+    try:
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.utils.tqdm import tqdm as hf_tqdm
+    except ImportError:
+        log.info("Hugging Face client is missing, using HTTP for %s", dest.name)
+        return False
+    if should_stop and should_stop():
+        raise DownloadCancelled()
+
+    class _FetchBar(hf_tqdm):
+        def __init__(self, *args, **kwargs):
+            self._received = 0
+            kwargs["disable"] = True
+            super().__init__(*args, **kwargs)
+            self._emit()
+
+        def update(self, n=1):
+            self._received += int(n or 0)
+            shown = super().update(n)
+            self._emit()
+            if should_stop and should_stop():
+                raise DownloadCancelled()
+            return shown
+
+        def update_transfer(self, n=1):
+            return None
+
+        def set_transfer_postfix_str(self, *args, **kwargs):
+            return None
+
+        def _emit(self) -> None:
+            if on_progress is None:
+                return
+            total = int(self.total) if self.total else 0
+            on_progress(self._received, total)
+
+    repo = match.group("repo")
+    revision = unquote(match.group("revision"))
+    filename = unquote(match.group("filename"))
+    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip() or None
+    stage = dest.with_name(dest.name + ".hf")
+    if stage.exists():
+        shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(parents=True, exist_ok=True)
+    try:
+        try:
+            got = Path(hf_hub_download(
+                repo,
+                filename,
+                revision=revision,
+                local_dir=stage,
+                token=token,
+                tqdm_class=_FetchBar,
+                library_name="neuralcomic",
+                library_version=__version__,
+            ))
+        except DownloadCancelled:
+            raise
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            message = str(exc).strip().splitlines()[0] if str(exc).strip() else "The download failed."
+            if len(message) > 180:
+                message = message[:177] + "..."
+            raise RuntimeError(message) from exc
+        if should_stop and should_stop():
+            raise DownloadCancelled()
+        _reject_download(got, dest)
+        if expected and _sha256(got) != expected:
+            got.unlink(missing_ok=True)
+            raise RuntimeError(f"checksum mismatch for {dest.name}")
+        dest.unlink(missing_ok=True)
+        got.replace(dest)
+        _clear_owned_xet_cache()
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    return True
+
+
 def download_file(
     url: str,
     dest: Path,
@@ -2065,6 +2213,9 @@ def download_file(
     expected = _normalize_sha256(sha256)
     if not expected and client is None:
         expected = _published_sha256(url)
+    # A caller that passes its own client is the HTTP path, including the tests.
+    if client is None and _download_huggingface(url, dest, on_progress, should_stop, expected):
+        return
     headers = {"User-Agent": _USER_AGENT}
     token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     if token:

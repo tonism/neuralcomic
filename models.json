@@ -4,24 +4,29 @@
       "source": "hf",
       "target": "ibm-granite/granite-4.1-3b-GGUF@ab4701481089b58a082ef63cc1cee738887293ff/granite-4.1-3b-Q3_K_M.gguf",
       "comment": "Fast, one plain continuous scene",
-      "ngram": true
+      "ngram": true,
+      "line": "This is the next moment, not the same one."
     },
     {
       "source": "hf",
       "target": "bartowski/Mistral-7B-Instruct-v0.3-GGUF@61fd4167fff3ab01ee1cfe0da183fa27a944db48/Mistral-7B-Instruct-v0.3-Q2_K.gguf",
       "comment": "Plain scenes in a continuous world",
-      "ngram": true
+      "ngram": true,
+      "line": "One thing was left behind."
     },
     {
       "source": "hf",
       "target": "techwithsergiu/Qwen3.5-text-9B-GGUF@dc190e4e53f03402f514751975e0c26c7f1fe5db/Qwen3.5-text-9B-Q4_K_M.gguf",
-      "comment": "Slow, populated scenes in a solid world"
+      "comment": "Slow, populated scenes in a solid world",
+      "line": "Use the backstory. Change one fact. Keep the rest."
     },
     {
       "source": "hf",
-      "target": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF@5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf",
-      "comment": "Quick, vivid scenes in a strong world",
-      "draft": 2
+      "target": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@5ad37d0645bfce69cab202c1077fad1243e25bed/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+      "comment": "Quick, tight scenes in a kept world",
+      "line": "Use the backstory. Show the wear.",
+      "draft": 2,
+      "ple": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@5ad37d0645bfce69cab202c1077fad1243e25bed/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
     },
     {
       "source": "hf",

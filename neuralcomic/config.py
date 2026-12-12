@@ -1,6 +1,6 @@
 """Paths and knobs for the bundled, offline stack.
 
-Text:    llama.cpp + Qwen3.6-35B-A3B (UD-Q2_K_XL, draft head, experts in system RAM, Apache-2.0)
+Text:    llama.cpp + Qwen4-35B-A3B (GSQ IQ2_S, draft head, n-gram table on disk, Apache-2.0)
 Images:  stable-diffusion.cpp. Steps and guidance come from models.json. An image model that omits them uses 4 steps and guidance 1. reuse false ignores a previous page and draws a new one.
 Voice:   eSpeak NG is the instant voice (en-us+m7). sherpa-onnx + Supertonic 3, speaker M5, is the fast neural voice (OpenRAIL-M weights).
 """
@@ -74,9 +74,11 @@ IMAGE_CFG = 1.0
 
 # Supertonic 3. voice.bin is sorted F1–F5 then M1–M5, so 9 is M5.
 # Eight steps is the setting the sherpa help uses. This sherpa build is CPU only.
+# Speed is sherpa's --speed. Larger is faster, and 1.0 is the default pace.
 # The pause is silence Chatterbox writes between sentences.
 SUPERTONIC_SID = 9
 SUPERTONIC_STEPS = 8
+SUPERTONIC_SPEED = 1.1
 ESPEAK_VOICE = "en-us+m7"
 SUPERTONIC_FILES = (
     "duration_predictor.int8.onnx",
@@ -216,22 +218,27 @@ MODEL_CATALOG: list[dict[str, object]] = [
         "target": "ibm-granite/granite-4.1-3b-GGUF@ab4701481089b58a082ef63cc1cee738887293ff/granite-4.1-3b-Q3_K_M.gguf",
         "comment": "Fast, one plain continuous scene",
         "ngram": True,
+        "line": "This is the next moment, not the same one.",
     },
     {
         "source": "hf",
         "target": "bartowski/Mistral-7B-Instruct-v0.3-GGUF@61fd4167fff3ab01ee1cfe0da183fa27a944db48/Mistral-7B-Instruct-v0.3-Q2_K.gguf",
         "comment": "Plain scenes in a continuous world",
         "ngram": True,
+        "line": "One thing was left behind.",
     },
     {
         "source": "hf",
         "target": "techwithsergiu/Qwen3.5-text-9B-GGUF@dc190e4e53f03402f514751975e0c26c7f1fe5db/Qwen3.5-text-9B-Q4_K_M.gguf",
         "comment": "Slow, populated scenes in a solid world",
+        "line": "Use the backstory. Change one fact. Keep the rest.",
     },
     {
         "source": "hf",
-        "target": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF@5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf",
-        "comment": "Quick, vivid scenes in a strong world",
+        "target": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@5ad37d0645bfce69cab202c1077fad1243e25bed/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+        "ple": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@5ad37d0645bfce69cab202c1077fad1243e25bed/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+        "comment": "Quick, tight scenes in a kept world",
+        "line": "Use the backstory. Show the wear.",
         "draft": 2,
     },
     {
@@ -315,10 +322,63 @@ def tools_path() -> Path:
 def ensure_tools_file() -> None:
     """Write tools.json beside the game when it is not already there.
 
-    A pin the player changed stays. The next launch reads that file and
-    downloads from it.
+    A pin the player changed stays. An official llama.cpp pin older than the
+    one this copy ships is rewritten, because that older build cannot load
+    the story models. The next launch reads that file and downloads from it.
     """
     write_if_missing(tools_path(), _bundled("tools.json"))
+    bring_llama_forward(tools_path())
+
+
+def _official_llama_build(url: object) -> int | None:
+    """The release number in an official llama.cpp link, if this is one."""
+    marker = "https://github.com/ggml-org/llama.cpp/releases/download/b"
+    if not isinstance(url, str) or not url.startswith(marker):
+        return None
+    digits = []
+    for char in url[len(marker) :]:
+        if not char.isdigit():
+            if char != "/" or not digits:
+                return None
+            break
+        digits.append(char)
+    if not digits:
+        return None
+    return int("".join(digits))
+
+
+def bring_llama_forward(path: Path) -> None:
+    """Replace an official llama.cpp pin that is older than the one this copy ships.
+
+    A link that does not point at those releases stays, and so does a newer
+    official build. Every other pin in the file stays.
+    """
+    bundled = _bundled("tools.json")
+    if not path.is_file() or not bundled.is_file():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        fresh = json.loads(bundled.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict) or not isinstance(fresh, dict):
+        return
+    current = data.get("llama")
+    shipped = fresh.get("llama")
+    if isinstance(current, str):
+        current = [current]
+    if not isinstance(current, list) or not isinstance(shipped, list) or not shipped:
+        return
+    if current == shipped:
+        return
+    have = [_official_llama_build(item) for item in current]
+    need = [_official_llama_build(item) for item in shipped]
+    if not have or any(item is None for item in have) or any(item is None for item in need):
+        return
+    if max(item for item in have if item is not None) >= max(item for item in need if item is not None):
+        return
+    data["llama"] = list(shipped)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 def _http_url(value: object) -> bool:

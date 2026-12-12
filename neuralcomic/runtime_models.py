@@ -291,24 +291,47 @@ def text_running() -> bool:
     return llm.running_choice() == wanted
 
 
+def _seat_ready(role: str, model_id: str) -> bool:
+    """The file and its program are on this PC, so this scene can use the seat."""
+    option = _by_id(role).get(model_id)
+    if option is None or not option.present:
+        return False
+    return not program_missing(option)
+
+
 def scene_choice() -> dict:
-    """The models, placements, and packing a scene should keep for itself."""
+    """The models, placements, and packing a scene should keep for itself.
+
+    A page, a voice, or a loop that is still downloading plays as none. The
+    saved choice is left alone, so the next scene uses that model once it arrives.
+    """
     chosen = _saved()
 
-    def pack(role: str, *, hold: bool) -> dict:
+    def pack(role: str, *, optional: bool) -> dict:
         item = chosen.get(role) or {}
-        packed = {"id": str(item.get("id") or ""), "device": str(item.get("device") or "")}
-        if hold:
+        model_id = str(item.get("id") or "")
+        device = str(item.get("device") or "")
+        if optional and not _seat_ready(role, model_id):
+            model_id, device = "none", "cpu"
+        packed = {"id": model_id, "device": device}
+        if optional:
             packed["hold"] = item.get("hold") is not False
         return packed
 
-    return {
-        "text": pack("text", hold=False),
-        "image": pack("image", hold=True),
-        "voice": pack("voice", hold=True),
-        "music": pack("music", hold=True),
-        "schedule": current_schedule(),
+    choice = {
+        "text": pack("text", optional=False),
+        "image": pack("image", optional=True),
+        "voice": pack("voice", optional=True),
+        "music": pack("music", optional=True),
+        "schedule": {},
     }
+    # The packing has to see these seats, including one that is still downloading.
+    token = _scene_pin.set(choice)
+    try:
+        choice["schedule"] = current_schedule()
+    finally:
+        _scene_pin.reset(token)
+    return choice
 
 
 def pin_scene(choice: dict) -> None:
@@ -605,6 +628,9 @@ def _saved() -> dict[str, dict]:
         device = str(item.get("device") or "")
         if role == "voice" and model_id == "plain":
             model_id = "espeak"
+        # Qwen 3.6's seat is now Qwen4. A save from before that still names the old id.
+        if role == "text" and model_id == "qwen36-35b" and "qwen4-35b" in _by_id(role):
+            model_id = "qwen4-35b"
         if model_id and (model_id not in _by_id(role) or device not in DEVICES):
             continue
         chosen[role] = {"id": model_id, "device": device if model_id else ""}

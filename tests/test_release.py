@@ -16,7 +16,7 @@ from neuralcomic.engines.image import (
 )
 from neuralcomic.engines.llm import card_ready
 from neuralcomic.engines.llm import executable_name, listener_is_llama
-from neuralcomic.engines.speech import _synthesize_espeak, audio_ready
+from neuralcomic.engines.speech import _synthesize_espeak, _synthesize_supertonic, audio_ready
 
 
 def _png(done: bool) -> bytes:
@@ -495,11 +495,11 @@ class MachineTests(unittest.TestCase):
         self.assertFalse(config.webview2_version_ok("0.0.0.0"))
         self.assertTrue(config.webview2_version_ok("131.0.2903.48"))
 
-    def test_build_6_is_release_1_6_0(self):
+    def test_build_7_is_release_1_7_0(self):
         from neuralcomic import __build__, __version__
 
-        self.assertEqual(__build__, 6)
-        self.assertEqual(__version__, "1.6.0")
+        self.assertEqual(__build__, 7)
+        self.assertEqual(__version__, "1.7.0")
 
 
 class InstantVoiceTests(unittest.TestCase):
@@ -512,6 +512,27 @@ class InstantVoiceTests(unittest.TestCase):
                  patch("neuralcomic.engines.speech.config.espeak_dir", return_value=None):
                 with self.assertRaisesRegex(RuntimeError, "not installed"):
                     _synthesize_espeak("Hello.", output)
+
+    def test_supertonic_speaks_a_little_faster_than_the_default(self):
+        from unittest.mock import patch
+
+        seen = {}
+
+        def run(args, timeout, cwd):
+            seen["args"] = args
+            partial = Path(next(item.split("=", 1)[1] for item in args if item.startswith("--output-filename=")))
+            partial.write_bytes(_wav(True))
+            return type("Done", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch("neuralcomic.engines.speech.runtime_models.active", return_value=type("Choice", (), {"id": "supertonic"})()), \
+                 patch("neuralcomic.engines.speech.config.tts_exe", return_value=root / "sherpa.exe"), \
+                 patch("neuralcomic.engines.speech.config.supertonic_dir", return_value=root / "voice"), \
+                 patch("neuralcomic.engines.speech.proc.run", side_effect=run), \
+                 patch("neuralcomic.engines.speech.timings.remember_load"):
+                _synthesize_supertonic("Hello.", root / "p0.wav")
+        self.assertIn("--speed=1.1", seen["args"])
 
     def test_a_narration_line_becomes_vox_delivery_note(self):
         from neuralcomic.engines.speech import delivery_line

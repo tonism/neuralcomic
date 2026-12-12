@@ -438,6 +438,8 @@ def runtime_select(body: RuntimeBody) -> dict:
             pipeline.offer_themes()
         finally:
             pipeline.release_text_load()
+    elif body.role == "text":
+        pipeline.offer_themes()
     return snap
 
 

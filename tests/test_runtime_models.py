@@ -16,9 +16,13 @@ def stand_in_library(root: Path) -> ModelLibrary:
     voice.mkdir(parents=True)
     for name in config.SUPERTONIC_FILES:
         (voice / name).write_bytes(b"x" * 1100)
-    story = root / "vendor" / "models" / "llm" / "Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf"
-    story.parent.mkdir(parents=True)
-    story.write_bytes(b"GGUF" + bytes(1_000_000 - 4))
+    folder = root / "vendor" / "models" / "llm"
+    folder.mkdir(parents=True)
+    for name in (
+        "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-ngram-Q8_0.gguf",
+    ):
+        (folder / name).write_bytes(b"GGUF" + bytes(1_000_000 - 4))
     return ModelLibrary(root, config.ROOT / "models.json")
 
 
@@ -402,14 +406,14 @@ class SelectionTests(unittest.TestCase):
             runtime_models._root_override = Path(folder)
             library = stand_in_library(Path(folder))
             with patch.object(config, "library", library), patch("neuralcomic.models._card", return_value=None):
-                snap = runtime_models.select("text", "qwen36-35b", "hybrid")
+                snap = runtime_models.select("text", "qwen4-35b", "hybrid")
             saved = json.loads((Path(folder) / "runtime-models.json").read_text(encoding="utf-8"))
-        self.assertEqual(saved["text"], {"id": "qwen36-35b", "device": "hybrid"})
+        self.assertEqual(saved["text"], {"id": "qwen4-35b", "device": "hybrid"})
         self.assertEqual(saved["image"]["id"], "")
         self.assertEqual(saved["voice"]["id"], "")
         text = next(role for role in snap["roles"] if role["id"] == "text")
         image = next(role for role in snap["roles"] if role["id"] == "image")
-        self.assertEqual(text["selected"]["id"], "qwen36-35b")
+        self.assertEqual(text["selected"]["id"], "qwen4-35b")
         self.assertEqual(image["selected"]["id"], "")
 
     def test_downloaded_music_waits_until_its_program_is_installed(self):
@@ -445,7 +449,7 @@ class SelectionTests(unittest.TestCase):
             try:
                 with patch.object(runtime_models, "_commit_room", return_value=8 * GB):
                     with self.assertRaises(ValueError):
-                        runtime_models.select("text", "qwen36-35b", "gpu")
+                        runtime_models.select("text", "qwen4-35b", "gpu")
             finally:
                 runtime_models._SAMPLE_BUDGET = previous
             self.assertFalse((Path(folder) / "runtime-models.json").exists())

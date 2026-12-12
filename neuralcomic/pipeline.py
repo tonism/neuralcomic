@@ -266,10 +266,19 @@ def blocks_delete(session_id: str) -> bool:
 
 
 def scene_key() -> str:
-    """The story, page, and voice models, each with the placement in use."""
+    """The story, page, voice, and music models, each with the placement in use.
+
+    A seat with nothing chosen yet counts as none. The opening estimate asks
+    before the scene pins that seat, and an empty choice must not refuse the start.
+    """
     parts = []
     for role in ("text", "image", "voice", "music"):
-        parts.append(f"{role}:{runtime_models.active(role).id}:{runtime_models.active_device(role)}")
+        try:
+            model_id = runtime_models.active(role).id
+            device = runtime_models.active_device(role)
+        except KeyError:
+            model_id, device = "none", "cpu"
+        parts.append(f"{role}:{model_id}:{device}")
     return "|".join(parts)
 
 
@@ -410,8 +419,17 @@ def shown_seconds() -> float | None:
     The story is always on this bar. A page, narration, or loop is on it
     only when the scene waits for that piece. A model that is already in
     memory does not add its startup. Narration and music that keep going
-    after the choices appear are not on this bar.
+    after the choices appear are not on this bar. A bad estimate leaves the
+    bar blank. It must not stop the scene from starting.
     """
+    try:
+        return _shown_seconds()
+    except Exception:
+        log.exception("could not estimate the scene")
+        return None
+
+
+def _shown_seconds() -> float | None:
     writing = _writing_seconds()
     held = tuple(role for role in ("image", "voice", "music") if runtime_models.holds(role))
     if writing is not None and all(_media_seconds(role) > 0 for role in held):
@@ -660,6 +678,8 @@ def _prepared_scene(
         return messages, temperature
     if model.temperature is not None:
         temperature = model.temperature
+    if model.line:
+        messages = director.with_line(messages, model.line)
     if model.remind and theme.strip():
         messages = director.with_remind(messages, theme, writing)
     return messages, temperature
@@ -1499,6 +1519,16 @@ def _needs_style(card: dict) -> bool:
 
 
 def theme_status() -> dict:
+    # The title keeps asking while the spinner is up. A download can select the
+    # story model before that screen asks for it, and that ask then sees no
+    # change and never starts the worlds. Start them from here instead.
+    if not turn_busy():
+        try:
+            option = runtime_models.active("text")
+        except KeyError:
+            option = None
+        if option is not None and option.present:
+            offer_themes()
     with _themes_guard:
         snapshot = {
             "ready": _themes_state["ready"],

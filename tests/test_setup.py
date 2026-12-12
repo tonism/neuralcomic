@@ -57,7 +57,7 @@ class ToolReadyTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"ok")
         (vendor / "sd" / "build.txt").write_text("master-1017-be48649", encoding="ascii")
-        (vendor / "llama" / "build.txt").write_text("b12125", encoding="ascii")
+        (vendor / "llama" / "build.txt").write_text("b13171", encoding="ascii")
 
 
 class InstallTests(unittest.TestCase):
@@ -146,6 +146,52 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(seen, ["https://example.test/llama-b12125.zip"])
             self.assertTrue(installer.status()["error"].startswith("The download stopped"))
 
+    def test_an_older_official_llama_pin_is_brought_forward(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "tools.json"
+            pins = json.loads(config._bundled("tools.json").read_text(encoding="utf-8"))
+            pins["llama"] = [
+                "https://github.com/ggml-org/llama.cpp/releases/download/b12125/llama-b12125-bin-win-cuda-12.4-x64.zip",
+                "https://github.com/ggml-org/llama.cpp/releases/download/b12125/cudart-llama-bin-win-cuda-12.4-x64.zip",
+            ]
+            pins["music"]["package"] = "https://example.test/mine.tar.gz"
+            dest.write_text(json.dumps(pins), encoding="utf-8")
+            config.bring_llama_forward(dest)
+            updated = json.loads(dest.read_text(encoding="utf-8"))
+            shipped = json.loads(config._bundled("tools.json").read_text(encoding="utf-8"))
+            self.assertEqual(updated["llama"], shipped["llama"])
+            self.assertEqual(updated["music"]["package"], "https://example.test/mine.tar.gz")
+
+    def test_a_custom_or_newer_llama_link_stays(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "tools.json"
+            pins = json.loads(config._bundled("tools.json").read_text(encoding="utf-8"))
+            custom = "https://example.test/llama-b12125.zip"
+            pins["llama"] = [custom, pins["llama"][1]]
+            dest.write_text(json.dumps(pins), encoding="utf-8")
+            config.bring_llama_forward(dest)
+            self.assertEqual(json.loads(dest.read_text(encoding="utf-8"))["llama"][0], custom)
+            newer = [
+                "https://github.com/ggml-org/llama.cpp/releases/download/b99999/llama-b99999-bin-win-cuda-12.4-x64.zip",
+                "https://github.com/ggml-org/llama.cpp/releases/download/b99999/cudart-llama-bin-win-cuda-12.4-x64.zip",
+            ]
+            pins["llama"] = newer
+            dest.write_text(json.dumps(pins), encoding="utf-8")
+            config.bring_llama_forward(dest)
+            self.assertEqual(json.loads(dest.read_text(encoding="utf-8"))["llama"], newer)
+            broken = "{not json"
+            dest.write_text(broken, encoding="utf-8")
+            config.bring_llama_forward(dest)
+            self.assertEqual(dest.read_text(encoding="utf-8"), broken)
+
+    def test_the_shipped_llama_pin_is_not_rewritten(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "tools.json"
+            text = config._bundled("tools.json").read_text(encoding="utf-8")
+            dest.write_text(text, encoding="utf-8")
+            config.bring_llama_forward(dest)
+            self.assertEqual(dest.read_text(encoding="utf-8"), text)
+
     def test_an_edited_tools_file_is_left_in_place(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -153,6 +199,31 @@ class InstallTests(unittest.TestCase):
             dest.write_text('{"llama": {"stamp": "mine"}}\n', encoding="utf-8")
             config.write_if_missing(dest, config._bundled("tools.json"))
             self.assertIn('"mine"', dest.read_text(encoding="utf-8"))
+
+    def test_a_new_story_tool_replaces_the_old_libraries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = root / "vendor" / "llama"
+            old.mkdir(parents=True)
+            (old / "llama-server.exe").write_bytes(b"old-server")
+            (old / "ggml-old.dll").write_bytes(b"old-dll")
+            (old / "build.txt").write_text("b12125", encoding="ascii")
+
+            def fetch(url, dest, on_progress=None):
+                if dest.name.startswith("cudart-llama"):
+                    _zip(dest, {"cuda/cudart64_12.dll": b"rt"})
+                elif "llama" in dest.name:
+                    _zip(dest, {"bin/llama-server.exe": b"new-server", "bin/llama.dll": b"new-dll"})
+                elif dest.name.startswith("cudart-sd"):
+                    _zip(dest, {"cuda/cublas64_12.dll": b"blas"})
+                else:
+                    _zip(dest, {"bin/sd-cli.exe": b"sd"})
+
+            Installer(root, fetch=fetch)._install()
+            self.assertEqual((old / "llama-server.exe").read_bytes(), b"new-server")
+            self.assertFalse((old / "ggml-old.dll").exists())
+            self.assertEqual((old / "llama.dll").read_bytes(), b"new-dll")
+            self.assertIn("b13171", (old / "build.txt").read_text(encoding="utf-8"))
 
     def test_a_stopped_download_stays_on_the_preparing_screen(self):
         with tempfile.TemporaryDirectory() as folder:

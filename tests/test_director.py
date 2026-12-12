@@ -9,8 +9,10 @@ from neuralcomic.director import (
     extract_json,
     fold_end,
     history_block,
+    LORE_SPEND,
     next_messages,
     opening_messages,
+    with_line,
     with_remind,
     parse_opening,
     parse_scene,
@@ -37,6 +39,37 @@ class DirectorTests(unittest.TestCase):
             "Write prose, choices, and state phrases in this style: short sentences, no jokes."
         ))
         self.assertNotIn("The place is", messages[1]["content"])
+
+    def test_a_shorter_line_replaces_the_shared_sentence_in_the_system_prompt(self):
+        messages = opening_messages("a stone lighthouse", {"music_bpm": 80})
+        swapped = with_line(messages, "Use the backstory.")
+        self.assertIn(LORE_SPEND, messages[0]["content"])
+        self.assertIn("Use the backstory.", swapped[0]["content"])
+        self.assertNotIn(LORE_SPEND, swapped[0]["content"])
+        self.assertNotIn("Use the backstory.", swapped[1]["content"])
+        self.assertEqual(with_line(messages, "  ")[0]["content"], messages[0]["content"])
+        followed = next_messages(
+            {
+                "theme": "a dock",
+                "bible": {
+                    "protagonist": "a keeper in a wool coat",
+                    "lore": "The lamp has been dark since the last supply boat.",
+                    "writing_style": "plain sentences",
+                    "image_style": "ink",
+                    "music_style": "a foghorn",
+                    "music_bpm": 72,
+                },
+                "state": [],
+                "scenes": [],
+                "story_so_far": "",
+                "summarized_through": 0,
+            },
+            "Climb the stair",
+        )
+        later = with_line(followed, "One thing was left behind.")
+        self.assertIn("One thing was left behind.", later[0]["content"])
+        self.assertNotIn(LORE_SPEND, later[0]["content"])
+        self.assertNotIn("One thing was left behind.", later[1]["content"])
 
     def test_one_schema_holds_the_story_and_the_sidebar(self):
         self.assertEqual(
@@ -273,6 +306,8 @@ class DirectorTests(unittest.TestCase):
         self.assertIn("Leave music_theme empty", prompt)
         self.assertIn("fresh_page", prompt)
         self.assertIn("Prefer music hold", prompt)
+        self.assertIn(LORE_SPEND, next_messages(session, "Step through")[0]["content"])
+        self.assertNotIn(LORE_SPEND, prompt)
         self.assertNotIn("contradict", prompt.lower())
         self.assertNotIn("grown long", prompt)
         self.assertNotIn("inventory", prompt.lower())
@@ -563,6 +598,8 @@ class DirectorTests(unittest.TestCase):
         self.assertIn("Prefer hold", system)
         self.assertNotIn("just arrived", system)
         self.assertIn("Do not call the protagonist the player", system)
+        self.assertIn(LORE_SPEND, system)
+        self.assertNotIn(LORE_SPEND, message)
 
     def test_music_hold_keeps_the_loop_and_lean_keeps_only_the_cue(self):
         base = {

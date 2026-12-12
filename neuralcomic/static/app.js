@@ -270,7 +270,14 @@ async function getJson(url, options) {
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     const detail = body.detail;
-    throw new Error(typeof detail === "string" ? detail : "Request failed");
+    if (typeof detail === "string" && detail) throw new Error(detail);
+    if (Array.isArray(detail)) {
+      const message = detail.map((item) => item && (item.msg || item.message)).filter(Boolean).join(" ");
+      if (message) throw new Error(message);
+    }
+    throw new Error(response.status >= 500
+      ? "Something went wrong while making this scene."
+      : `The server returned ${response.status}.`);
   }
   return body;
 }
@@ -608,13 +615,14 @@ async function refreshHealth() {
   const promptButtons = prompts.querySelectorAll(".theme-pick");
   const story = storyOnDisk();
   const lines = healthLines(body);
-  state.playable = Boolean(body.ok) && story;
+  const machine = body.machine && body.machine.length;
+  state.playable = story && !machine;
   state.downloading = Boolean(body.downloading);
-  begin.disabled = state.busy;
+  begin.disabled = state.busy || !state.playable;
   promptButtons.forEach((button) => {
     button.disabled = state.busy;
   });
-  const showLines = !state.playable && lines && (story || body.downloading || (body.missing && body.missing.length));
+  const showLines = Boolean(lines) && (!state.playable || body.downloading || (body.missing && body.missing.length));
   health.hidden = !showLines;
   health.textContent = showLines ? lines : "";
   if (!body.ok && (body.downloading || (body.missing && body.missing.length))) {
@@ -1454,7 +1462,7 @@ function explainProblem(raw) {
   if (lower.includes("unfinished") || lower.includes("interrupted")) return "This scene was left unfinished.";
   if (lower.includes("already ended")) return "This story has already ended.";
   if (lower.includes("not installed") || lower.includes("not ready") || lower.includes("bundled")) return "A piece of the game is missing.";
-  if (lower.includes("failed to fetch") || lower.includes("request failed") || lower.includes("network")) return "The game could not be reached.";
+  if (lower.includes("failed to fetch") || lower.includes("networkerror") || lower.includes("network error")) return "The game could not be reached.";
   if (text.length <= 160 && !/traceback|exception/i.test(text)) return text.endsWith(".") ? text : `${text}.`;
   return "Something went wrong while making this scene.";
 }

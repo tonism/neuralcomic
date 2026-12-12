@@ -3,6 +3,7 @@ Neural Comic
 This game runs on your computer. It does not send the story anywhere.
 
 You need Windows, a current NVIDIA driver, and the Microsoft WebView2 runtime.
+A PC with 6 GB of memory can play.
 WebView2 is already on most Windows 10 and 11 PCs. If the game asks for it,
 install it from Microsoft and start again. Windows may ask for confirmation
 before it runs this program.
@@ -33,7 +34,9 @@ Restart the game after you edit that file.
 
 tools.json, next to this file, is the links for the tools the game downloads.
 Change a link and start the game again to fetch that build. The game writes
-this file once, when it is missing, and leaves your edits in place.
+this file once, when it is missing, and leaves your edits in place. A llama.cpp
+link from an older copy of the game is brought up to the build this copy needs.
+Any other link you changed stays.
 
 The words of the whole story are kept. The picture and the narration on screen
 are the scene you are playing.

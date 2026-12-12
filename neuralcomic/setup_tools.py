@@ -8,6 +8,8 @@ own Python when that voice is downloaded. The full and XL music models
 install their Python when one of them is downloaded. Q4 fetches its runner
 with that model.
 A finished tool is left in place, and a partial download continues.
+Replacing the story tool removes the previous llama.cpp first, so an older
+build's libraries are not left beside the new one.
 eSpeak is extracted into vendor and is not installed into Windows.
 """
 
@@ -601,6 +603,8 @@ class Installer:
         packed = self._fetch_all(self._pins["llama"], cache)
         self._hold("Unpacking")
         dest = vendor / "llama"
+        if dest.exists():
+            shutil.rmtree(dest)
         for archive in packed:
             install_zip(archive, dest)
         (dest / "build.txt").write_text(_identity(self._pins["llama"]), encoding="utf-8")

@@ -42,6 +42,99 @@ class SceneTacticTests(unittest.TestCase):
         image_stop.assert_not_called()
 
 
+class SceneArrivalTests(unittest.TestCase):
+    def test_a_scene_disables_a_seat_that_has_not_arrived(self):
+        saved = {
+            "text": {"id": "granite", "device": "gpu"},
+            "image": {"id": "anima-aio", "device": "gpu", "hold": True},
+            "voice": {"id": "supertonic", "device": "cpu", "hold": False},
+            "music": {"id": "ace-step-q4", "device": "gpu", "hold": True},
+        }
+        ready = SimpleNamespace(id="ready", present=True)
+        waiting = SimpleNamespace(id="waiting", present=False)
+        tool = SimpleNamespace(id="supertonic", present=True, needs_program=True)
+        catalog = {
+            "text": {"granite": SimpleNamespace(id="granite", present=True)},
+            "image": {"anima-aio": waiting, "none": SimpleNamespace(id="none", present=True, engine="none")},
+            "voice": {"supertonic": tool, "none": SimpleNamespace(id="none", present=True, engine="none")},
+            "music": {"ace-step-q4": waiting, "none": SimpleNamespace(id="none", present=True, engine="none")},
+        }
+
+        def schedule():
+            self.assertEqual(runtime_models.active("image").id, "none")
+            self.assertEqual(runtime_models.active("voice").id, "none")
+            return {"keep_text": True}
+
+        with (
+            patch.object(runtime_models, "_saved", return_value=saved),
+            patch.object(runtime_models, "_by_id", side_effect=lambda role: catalog[role]),
+            patch.object(runtime_models, "program_missing", side_effect=lambda option: getattr(option, "needs_program", False)),
+            patch.object(runtime_models, "current_schedule", side_effect=schedule),
+            patch.object(runtime_models, "_write", side_effect=AssertionError("saved choice changed")),
+        ):
+            choice = runtime_models.scene_choice()
+        self.assertEqual(choice["text"], {"id": "granite", "device": "gpu"})
+        self.assertEqual(choice["image"], {"id": "none", "device": "cpu", "hold": True})
+        self.assertEqual(choice["voice"], {"id": "none", "device": "cpu", "hold": False})
+        self.assertEqual(choice["music"], {"id": "none", "device": "cpu", "hold": True})
+        self.assertEqual(choice["schedule"], {"keep_text": True})
+        self.assertEqual(saved["image"]["id"], "anima-aio")
+        self.assertIsNone(runtime_models._pinned())
+
+    def test_a_scene_keeps_a_seat_that_is_already_on_disk(self):
+        saved = {
+            "text": {"id": "granite", "device": "gpu"},
+            "image": {"id": "anima-aio", "device": "gpu", "hold": True},
+            "voice": {"id": "none", "device": "cpu", "hold": False},
+            "music": {"id": "none", "device": "cpu", "hold": False},
+        }
+        ready = SimpleNamespace(id="anima-aio", present=True, engine="image")
+        quiet = SimpleNamespace(id="none", present=True, engine="none")
+        catalog = {
+            "text": {"granite": SimpleNamespace(id="granite", present=True, engine="llama")},
+            "image": {"anima-aio": ready, "none": quiet},
+            "voice": {"none": quiet},
+            "music": {"none": quiet},
+        }
+        with (
+            patch.object(runtime_models, "_saved", return_value=saved),
+            patch.object(runtime_models, "_by_id", side_effect=lambda role: catalog[role]),
+            patch.object(runtime_models, "program_missing", return_value=False),
+            patch.object(runtime_models, "current_schedule", return_value={"keep_image": True}),
+        ):
+            choice = runtime_models.scene_choice()
+        self.assertEqual(choice["image"], {"id": "anima-aio", "device": "gpu", "hold": True})
+        self.assertEqual(choice["voice"]["id"], "none")
+
+    def test_an_opening_estimate_survives_a_seat_that_is_not_chosen(self):
+        saved = {
+            "text": {"id": "granite", "device": "gpu"},
+            "image": {"id": "", "device": "", "hold": True},
+            "voice": {"id": "", "device": "", "hold": False},
+            "music": {"id": "none", "device": "cpu", "hold": False},
+        }
+        granite = SimpleNamespace(id="granite", present=True, engine="llama")
+        quiet = SimpleNamespace(id="none", present=True, engine="none")
+        catalog = {
+            "text": {"granite": granite},
+            "image": {"none": quiet},
+            "voice": {"none": quiet},
+            "music": {"none": quiet},
+        }
+        with (
+            patch.object(runtime_models, "_saved", return_value=saved),
+            patch.object(runtime_models, "_by_id", side_effect=lambda role: catalog[role]),
+            patch.object(pipeline, "_writing_seconds", return_value=20.0),
+            patch.object(pipeline.timings, "average", return_value=None),
+            patch.object(pipeline.timings, "clock", return_value={"step_seconds": 0, "work_seconds": 0, "load_seconds": 0}),
+        ):
+            self.assertEqual(
+                pipeline.scene_key(),
+                "text:granite:gpu|image:none:cpu|voice:none:cpu|music:none:cpu",
+            )
+            self.assertIsNone(pipeline.shown_seconds())
+
+
 class ScenePinTests(unittest.TestCase):
     def tearDown(self):
         runtime_models.clear_scene_pin()

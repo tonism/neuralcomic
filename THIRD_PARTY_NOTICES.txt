@@ -24,6 +24,9 @@ The exact builds are tools.json, beside this file.
 - Python (PSF License). The game exe contains the Python that shows the
   window. A second copy, embeddable Python 3.12.10, is installed into
   vendor\python only when a player downloads the Chatterbox voice.
+- huggingface_hub and hf_xet (Apache-2.0). A model file from Hugging Face
+  is fetched by this client. When the repo stores that file in Xet, the
+  download uses Xet. https://github.com/huggingface/huggingface_hub
 - PyTorch (BSD-3-Clause) 2.11.0 with CUDA 12.8, installed with that
   Chatterbox voice program — https://github.com/pytorch/pytorch
   Chatterbox 0.1.7 is installed in that same program.

@@ -1,8 +1,8 @@
 {
   "_comment": "Links for the tools this game downloads. Change a link and start the game again. A tool already on this PC is kept until its link changes. This file is written once, when it is missing, and edits are left in place. Chatterbox is the voice program. Music is the program for the full and XL loops. Both name a package, a Python, and a torch build. Q4 fetches its own runner with that model.",
   "llama": [
-    "https://github.com/ggml-org/llama.cpp/releases/download/b12125/llama-b12125-bin-win-cuda-12.4-x64.zip",
-    "https://github.com/ggml-org/llama.cpp/releases/download/b12125/cudart-llama-bin-win-cuda-12.4-x64.zip"
+    "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-cuda-12.4-x64.zip",
+    "https://github.com/ggml-org/llama.cpp/releases/download/b13171/cudart-llama-bin-win-cuda-12.4-x64.zip"
   ],
   "sd": [
     "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1017-be48649/sd-master-be48649-bin-win-cuda12-x64.zip",

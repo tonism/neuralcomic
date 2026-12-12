@@ -212,6 +212,7 @@ class LlmEngine:
                     f"port {config.LLM_PORT} is in use by another program. Close it and try again."
                 )
             help_text = _help_text(exe)
+            table = next((item.path for item in choice.files if not item.resident), None)
             base = self._base_args(
                 exe,
                 model,
@@ -219,6 +220,7 @@ class LlmEngine:
                 moe=choice.moe and device != "gpu",
                 draft=choice.draft,
                 ngram=choice.ngram,
+                ple=table,
             )
             started = time.monotonic()
             try:
@@ -278,6 +280,7 @@ class LlmEngine:
         moe: bool = False,
         draft: int = 0,
         ngram: bool = False,
+        ple: Path | None = None,
     ) -> list[str]:
         args = [
             str(exe),
@@ -292,6 +295,8 @@ class LlmEngine:
             "-t",
             "6",
         ]
+        if ple is not None and "--ple" in help_text:
+            args.extend(["--ple", str(ple)])
         if "--jinja" in help_text:
             args.append("--jinja")
         if "--reasoning-budget" in help_text:

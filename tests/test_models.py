@@ -66,13 +66,13 @@ _SAMPLE = """
 
 class ModelConfigTests(unittest.TestCase):
     def test_shipped_defaults_keep_the_baked_in_filenames(self):
-        self.assertEqual(config.llm_model().name, "Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf")
+        self.assertEqual(config.llm_model().name, "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf")
         self.assertEqual(config.diffusion_model().name, "z_image_turbo-Q4_K.gguf")
         self.assertEqual(config.vae_model().name, "ae.safetensors")
         self.assertEqual(config.image_llm_model().name, "Qwen3-4B-Instruct-2507-Q4_K_M.gguf")
         self.assertEqual(config.library.path("voice").name, "supertonic")
         titles = {item.id: item.title for item in config.library.catalog()}
-        self.assertEqual(titles["qwen36-35b"], "Qwen3.6 35B A3B UD Q2_K_XL")
+        self.assertEqual(titles["qwen4-35b"], "Qwen4 35B A3B GSQ RCO IQ2_S")
         self.assertEqual(titles["z-image-turbo"], "Z-Image Turbo Q4_K")
         self.assertEqual(titles["supertonic"], "Supertonic 3")
         self.assertEqual(titles["chatterbox"], "Chatterbox Turbo")
@@ -84,7 +84,7 @@ class ModelConfigTests(unittest.TestCase):
         self.assertEqual(espeak.engine, "espeak")
         if espeak.present:
             self.assertGreater(espeak.weight, 1_000_000)
-        story = next(item for item in config.library.catalog() if item.id == "qwen36-35b")
+        story = next(item for item in config.library.catalog() if item.id == "qwen4-35b")
         smaller = next(item for item in config.library.catalog() if item.id == "granite-4.1-3b")
         if story.paths[0].is_file():
             self.assertTrue(story.moe)
@@ -108,7 +108,7 @@ class ModelConfigTests(unittest.TestCase):
                 "granite-4.1-3b",
                 "mistral-7b-v0.3",
                 "qwen35-9b",
-                "qwen36-35b",
+                "qwen4-35b",
                 "anima-aio",
                 "anima-turbo",
                 "z-image-turbo",
@@ -129,9 +129,11 @@ class ModelConfigTests(unittest.TestCase):
         self.assertEqual(tags["granite-4.1-3b"], "Fast, one plain continuous scene")
         self.assertEqual(tags["mistral-7b-v0.3"], "Plain scenes in a continuous world")
         self.assertEqual(tags["qwen35-9b"], "Slow, populated scenes in a solid world")
-        self.assertEqual(tags["qwen36-35b"], "Quick, vivid scenes in a strong world")
+        self.assertEqual(tags["qwen4-35b"], "Quick, tight scenes in a kept world")
         self.assertEqual(story.draft, 2)
-        self.assertTrue(all(item.draft == 0 for item in config.library.catalog() if item.id != "qwen36-35b"))
+        self.assertEqual(story.paths[1].name, "Qwen4-35B-A3B-ngram-Q8_0.gguf")
+        self.assertFalse(story.files[1].resident)
+        self.assertTrue(all(item.draft == 0 for item in config.library.catalog() if item.id != "qwen4-35b"))
         self.assertEqual(tags["anima-aio"], "Fast, simple repeated panels")
         floor = next(item for item in config.library.catalog() if item.id == "anima-aio")
         self.assertEqual(floor.title, "Anima AIO")
@@ -213,14 +215,17 @@ class ModelConfigTests(unittest.TestCase):
     def test_only_the_king_asks_the_server_to_draft(self):
         from neuralcomic.engines.llm import LlmEngine
 
-        story = next(item for item in config.library.catalog() if item.id == "qwen36-35b")
-        self.assertEqual(story.paths[0].name, "Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf")
-        self.assertEqual(story.name, "Qwen3.6 35B A3B UD Q2_K_XL")
+        story = next(item for item in config.library.catalog() if item.id == "qwen4-35b")
+        self.assertEqual(story.paths[0].name, "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf")
+        self.assertEqual(story.name, "Qwen4 35B A3B GSQ RCO IQ2_S")
         engine = LlmEngine()
-        args = engine._base_args(Path("llama-server.exe"), story.paths[0], "--spec-type", draft=story.draft)
+        args = engine._base_args(
+            Path("llama-server.exe"), story.paths[0], "--spec-type --ple", draft=story.draft, ple=story.paths[1]
+        )
         self.assertEqual(args[args.index("--spec-type") + 1], "draft-mtp")
         self.assertEqual(args[args.index("--spec-draft-n-max") + 1], "2")
         self.assertEqual(args[args.index("-np") + 1], "1")
+        self.assertEqual(args[args.index("--ple") + 1], str(story.paths[1]))
         plain = engine._base_args(Path("llama-server.exe"), Path("m.gguf"), "--spec-type", draft=0)
         self.assertNotIn("--spec-type", plain)
         self.assertNotIn("-np", plain)
@@ -239,6 +244,30 @@ class ModelConfigTests(unittest.TestCase):
         self.assertTrue(all(item.temperature is None and item.remind is False for item in stories))
         granite = next(item for item in stories if item.id == "granite-4.1-3b")
         self.assertTrue(granite.ngram)
+        self.assertEqual(granite.line, "This is the next moment, not the same one.")
+        by_id = {item.id: item.line for item in stories}
+        self.assertEqual(by_id["mistral-7b-v0.3"], "One thing was left behind.")
+        self.assertEqual(by_id["qwen35-9b"], "Use the backstory. Change one fact. Keep the rest.")
+        self.assertEqual(by_id["qwen4-35b"], "Use the backstory. Show the wear.")
+
+    def test_the_loaded_story_model_swaps_its_sentence_before_the_turn(self):
+        from neuralcomic import director, pipeline
+
+        messages = director.opening_messages("a dock", {"music_bpm": 80})
+        shorter = SimpleNamespace(temperature=None, remind=False, line="Use the backstory.")
+        with patch.object(pipeline.runtime_models, "active", return_value=shorter):
+            prepared, temperature = pipeline._prepared_scene(
+                messages, temperature=0.9, theme="a dock"
+            )
+        self.assertEqual(temperature, 0.9)
+        self.assertIn("Use the backstory.", prepared[0]["content"])
+        self.assertNotIn(director.LORE_SPEND, prepared[0]["content"])
+        self.assertIn(director.LORE_SPEND, messages[0]["content"])
+        self.assertNotIn("Use the backstory.", prepared[1]["content"])
+        shared = SimpleNamespace(temperature=None, remind=False, line="")
+        with patch.object(pipeline.runtime_models, "active", return_value=shared):
+            kept, _temperature = pipeline._prepared_scene(messages, temperature=0.8, theme="a dock")
+        self.assertIn(director.LORE_SPEND, kept[0]["content"])
 
     def test_models_sort_by_size(self):
         for role in ("text", "image", "voice", "music"):
@@ -1033,6 +1062,79 @@ class ModelConfigTests(unittest.TestCase):
             self.assertEqual(seen, [None])
 
 
+    def test_a_huggingface_file_uses_the_hub_client(self):
+        from neuralcomic.models import DownloadCancelled
+
+        body = b"GGUFmodel-bytes"
+        digest = hashlib.sha256(body).hexdigest()
+        seen = {}
+        progress = []
+
+        def fake_download(repo_id, filename, *, revision, local_dir, token, tqdm_class, library_name, library_version):
+            seen["repo"] = repo_id
+            seen["filename"] = filename
+            seen["revision"] = revision
+            seen["library"] = library_name
+            path = Path(local_dir) / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            bar = tqdm_class(total=len(body))
+            bar.update(len(body))
+            return str(path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "weights.gguf"
+            with patch("huggingface_hub.hf_hub_download", side_effect=fake_download):
+                download_file(
+                    "https://huggingface.co/owner/name/resolve/abc%2F123/split/weights.gguf",
+                    dest,
+                    on_progress=lambda received, total: progress.append((received, total)),
+                    sha256=digest,
+                )
+            self.assertEqual(dest.read_bytes(), body)
+            self.assertFalse(dest.with_name(dest.name + ".hf").exists())
+            self.assertEqual(seen["repo"], "owner/name")
+            self.assertEqual(seen["filename"], "split/weights.gguf")
+            self.assertEqual(seen["revision"], "abc/123")
+            self.assertEqual(seen["library"], "neuralcomic")
+            self.assertIn((len(body), len(body)), progress)
+
+            def stop_download(repo_id, filename, *, revision, local_dir, token, tqdm_class, library_name, library_version):
+                bar = tqdm_class(total=10)
+                bar.update(1)
+                bar.update(1)
+                return str(Path(local_dir) / filename)
+
+            stopped = dest.with_name("stopped.gguf")
+            calls = {"n": 0}
+
+            def stop():
+                calls["n"] += 1
+                return calls["n"] > 1
+
+            with patch("huggingface_hub.hf_hub_download", side_effect=stop_download):
+                with self.assertRaises(DownloadCancelled):
+                    download_file(
+                        "https://huggingface.co/owner/name/resolve/main/model.gguf",
+                        stopped,
+                        should_stop=stop,
+                    )
+            self.assertFalse(stopped.exists())
+            self.assertFalse(stopped.with_name(stopped.name + ".hf").exists())
+
+    def test_a_non_huggingface_link_stays_on_http(self):
+        body = b"GGUFtool-bytes"
+
+        def send(request):
+            return httpx.Response(200, content=body, headers={"content-length": str(len(body))})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "tool.gguf"
+            with patch("huggingface_hub.hf_hub_download", side_effect=AssertionError("hub")), \
+                 httpx.Client(transport=httpx.MockTransport(send)) as client:
+                download_file("https://example.com/tool.gguf", dest, client=client)
+            self.assertEqual(dest.read_bytes(), body)
+
 class FolderFileTests(unittest.TestCase):
     def test_a_missing_note_is_copied_and_an_existing_one_stays(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1084,8 +1186,10 @@ class FolderFileTests(unittest.TestCase):
             rows = saved["models"]
             king = [row for row in rows if "35B-A3B" in row["target"]]
             self.assertEqual(len(king), 1)
-            self.assertTrue(king[0]["target"].endswith("Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf"))
-            self.assertEqual(king[0]["comment"], "Quick, vivid scenes in a strong world")
+            self.assertTrue(king[0]["target"].endswith("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"))
+            self.assertTrue(king[0]["ple"].endswith("Qwen4-35B-A3B-ngram-Q8_0.gguf"))
+            self.assertEqual(king[0]["comment"], "Quick, tight scenes in a kept world")
+            self.assertNotIn("name", king[0])
             self.assertEqual(king[0]["draft"], 2)
             self.assertFalse(any("Falcon" in str(row.get("target")) for row in rows))
             added = rows[-1]
