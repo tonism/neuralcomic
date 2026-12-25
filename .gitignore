@@ -14,6 +14,5 @@ runtime-models.json
 .cache/
 .cursor/
 *.zippp
-lab/*
-!lab/*.py
+lab/
 checkpoints/

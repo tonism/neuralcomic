@@ -46,13 +46,13 @@ Use Python 3.12 and Node.js 24. No model weights or running game are needed. Fro
 
 ```powershell
 .\vendor\python\python.exe -m pip install -r requirements-dev.txt
-.\vendor\python\python.exe -m ruff check neuralcomic tests tools lab
-.\vendor\python\python.exe -m ruff format --check neuralcomic tests tools lab
+.\vendor\python\python.exe -m ruff check neuralcomic tests tools
+.\vendor\python\python.exe -m ruff format --check neuralcomic tests tools
 .\vendor\python\python.exe -m unittest discover -s tests
 node --test tests/*.test.js
 ```
 
-The Python suite exercises turns, failure recovery, downloads, and scheduling with stand-in engines. The Node tests exercise scene transitions and audio with simulated browser APIs. The [lab scripts](lab/) are separate experiments that use a real model.
+The Python suite exercises turns, failure recovery, downloads, and scheduling with stand-in engines. The Node tests exercise scene transitions and audio with simulated browser APIs.
 
 ## Build the Windows launcher
 

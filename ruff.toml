@@ -1,6 +1,6 @@
 target-version = "py312"
 line-length = 120
-extend-exclude = ["vendor", "saves", "gallery"]
+extend-exclude = ["vendor", "saves", "lab"]
 
 [lint]
 extend-select = ["B006", "B007", "B012", "B023", "B904"]
