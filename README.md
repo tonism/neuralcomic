@@ -4,6 +4,10 @@ Neural Comic is a single-player interactive story. Choose a world, then pick an 
 
 Generation runs on your PC. The interface listens on `127.0.0.1:7860`. Setup and the model menu use the network for downloads and metadata; story text stays local. This repository contains the source, not the executable, inference tools, or model weights.
 
+## Play
+
+Download [NeuralComic-build-7.zip](https://github.com/tonism/neuralcomic/releases/download/build-7/NeuralComic-build-7.zip) from the [Build 7 release](https://github.com/tonism/neuralcomic/releases/tag/build-7). Unzip it, open the `NeuralComic` folder, read [PLAYER.txt](PLAYER.txt), and start `NeuralComic.exe`. The first launch downloads the story and page tools. Inference tools and model weights are not in the zip.
+
 ## Run from source
 
 Use 64-bit Windows 10 or 11, a current NVIDIA driver, and Microsoft WebView2 for the desktop window. Memory and disk requirements depend on the models you choose. Start with a small story model and leave the other three roles off if memory is limited.
