@@ -15,14 +15,20 @@ import re
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
+from functools import cached_property
 from pathlib import Path
 
 from neuralcomic import config, timings
-from neuralcomic.residency import LOW_VRAM as VRAM_HEADROOM
 from neuralcomic.engines.proc import hidden_kwargs
+from neuralcomic.json_store import write_json
 from neuralcomic.models import CatalogModel, DownloadCancelled, planned_download_bytes
+from neuralcomic.residency import LOW_VRAM
 
 log = logging.getLogger("neuralcomic.runtime")
+VRAM_HEADROOM = LOW_VRAM
+# Menu requests and completed downloads can change different seats concurrently.
+_choice_lock = threading.RLock()
 # Set on the scene thread and copied into the page and narration threads.
 # A change saved while that scene is running stays in the file for the next one.
 _scene_pin: contextvars.ContextVar[dict | None] = contextvars.ContextVar("neuralcomic_scene", default=None)
@@ -58,7 +64,14 @@ def describe(
     total_vram: int = 0,
 ) -> dict:
     if device not in DEVICES:
-        return {"ok": False, "fits": False, "supported": False, "reason": "Unknown placement", "gpu_bytes": 0, "ram_bytes": 0}
+        return {
+            "ok": False,
+            "fits": False,
+            "supported": False,
+            "reason": "Unknown placement",
+            "gpu_bytes": 0,
+            "ram_bytes": 0,
+        }
     if not splits and device == "hybrid":
         return {
             "ok": False,
@@ -81,11 +94,25 @@ def describe(
     if weight <= 0 and peak is None and not known_working_set(role, model_id):
         # The size is not known yet, or the file is not here. That is not a
         # memory failure, so the player can still ask for the download.
-        return {"ok": False, "fits": True, "supported": True, "reason": "Not on this PC", "gpu_bytes": 0, "ram_bytes": 0}
+        return {
+            "ok": False,
+            "fits": True,
+            "supported": True,
+            "reason": "Not on this PC",
+            "gpu_bytes": 0,
+            "ram_bytes": 0,
+        }
     from neuralcomic import residency
 
     verdict = residency.judge(
-        weight, device, free_ram, free_vram, total_vram, peak, role=role, model_id=model_id,
+        weight,
+        device,
+        free_ram,
+        free_vram,
+        total_vram,
+        peak,
+        role=role,
+        model_id=model_id,
     )
     fits = verdict["fits"]
     reason = verdict["reason"]
@@ -124,9 +151,19 @@ def placement(
     total_vram: int = 0,
 ) -> tuple[bool, str]:
     item = describe(
-        kind, weight, device, free_vram, free_ram,
-        present=present, cpu_only=cpu_only, builtin=builtin, splits=splits,
-        peak=peak, role=role, model_id=model_id, total_vram=total_vram,
+        kind,
+        weight,
+        device,
+        free_vram,
+        free_ram,
+        present=present,
+        cpu_only=cpu_only,
+        builtin=builtin,
+        splits=splits,
+        peak=peak,
+        role=role,
+        model_id=model_id,
+        total_vram=total_vram,
     )
     return bool(item["ok"]), str(item["reason"])
 
@@ -155,11 +192,52 @@ def _box_gb(count: int) -> str:
     """Capacity as sold. A 6 GiB card and 32 GiB of memory read 6 GB and 32 GB."""
     if count <= 0:
         return "—"
-    return f"{round(count / (1024 ** 3))} GB"
+    return f"{round(count / (1024**3))} GB"
 
 
 def _catalog() -> list[CatalogModel]:
     return config.library.catalog()
+
+
+class _ModelRead:
+    """One poll or scheduling decision, never a cache across requests."""
+
+    @cached_property
+    def catalog(self) -> list[CatalogModel]:
+        return _catalog()
+
+    @cached_property
+    def by_role(self) -> dict[str, dict[str, CatalogModel]]:
+        indexed: dict[str, dict[str, CatalogModel]] = {}
+        for option in self.catalog:
+            indexed.setdefault(option.role, {})[option.id] = option
+        return indexed
+
+    @cached_property
+    def chosen(self) -> dict[str, dict]:
+        return _decode_choices(_read_raw())
+
+
+_reading: contextvars.ContextVar[_ModelRead | None] = contextvars.ContextVar("model_read", default=None)
+
+
+@contextmanager
+def model_read():
+    """Resolve nested lookups against the same catalog and saved choices.
+
+    A scene pin still takes precedence. End the scope before writing choices
+    or starting an engine, so the next operation sees any intervening edit.
+    """
+    current = _reading.get()
+    if current is not None:
+        yield current
+        return
+    current = _ModelRead()
+    token = _reading.set(current)
+    try:
+        yield current
+    finally:
+        _reading.reset(token)
 
 
 def _cpu_only_model(model: dict) -> bool:
@@ -280,6 +358,7 @@ def _swap_inverted_badges(models: list[dict], speed: str, quality: str) -> dict[
     return {"speed": quality, "quality": speed}
 
 
+@model_read()
 def text_running() -> bool:
     """The saved story model is already loaded in this placement."""
     from neuralcomic.engines.llm import engine as llm
@@ -299,6 +378,7 @@ def _seat_ready(role: str, model_id: str) -> bool:
     return not program_missing(option)
 
 
+@model_read()
 def scene_choice() -> dict:
     """The models, placements, and packing a scene should keep for itself.
 
@@ -447,10 +527,11 @@ def schedule(seats: dict[str, dict | None], *, vram_room: int, ram_room: int) ->
     """Which models share a moment, and which of the resident ones stay up.
 
     The story is always first. The page, the voice, and a CPU loop share the
-    next moment. A GPU or MIXED loop is a later moment. A resident model stays
-    into that next moment only when its bytes still fit beside it. Voice and
-    music are one-shot programs, so only the story model and the art model
-    can stay.
+    next moment when those loads fit together. Otherwise the voice waits
+    until the page has left. A GPU or MIXED loop is a later moment. A
+    resident model stays into that next moment only when its bytes still fit
+    beside it. Voice and music are one-shot programs, so only the story
+    model and the art model can stay.
     """
     text = seats.get("text")
     image = seats.get("image")
@@ -458,7 +539,11 @@ def schedule(seats: dict[str, dict | None], *, vram_room: int, ram_room: int) ->
     music = seats.get("music")
     music_cpu = bool(music and music.get("cpu"))
     music_later = bool(music and not music.get("cpu"))
-    draw = [seat for seat in (image, voice, music if music_cpu else None) if seat]
+    together = [seat for seat in (image, voice, music if music_cpu else None) if seat]
+    # The page and the narration share the draw only when both fit on the card
+    # and in memory at once. Otherwise the narration waits for the page.
+    voice_after_page = bool(image and voice) and not _fits(together, vram_room, ram_room)
+    draw = [seat for seat in (image, None if voice_after_page else voice, music if music_cpu else None) if seat]
     keep_text = bool(text) and _fits([text, *draw], vram_room, ram_room)
     keep_image = bool(text and image) and _fits([text, image], vram_room, ram_room)
     text_in_score = False
@@ -489,9 +574,10 @@ def schedule(seats: dict[str, dict | None], *, vram_room: int, ram_room: int) ->
             "While drawing",
             ({"text"} if keep_text else set())
             | ({"image"} if image else set())
-            | ({"voice"} if voice else set())
+            | ({"voice"} if voice and not voice_after_page else set())
             | ({"music"} if music_cpu else set()),
         ),
+        moment("speak", "While narrating", {"voice"} if voice_after_page else set()),
         moment(
             "score",
             "While composing",
@@ -503,6 +589,7 @@ def schedule(seats: dict[str, dict | None], *, vram_room: int, ram_room: int) ->
     return {
         "keep_text": keep_text,
         "keep_image": keep_image,
+        "voice_after_page": voice_after_page,
         "release_text_before_music": release_text_before_music,
         "stop_image_for_music": stop_image_for_music,
         "moments": [item for item in moments if item],
@@ -528,12 +615,16 @@ def seats_from_roles(roles: list[dict]) -> dict[str, dict]:
     return found
 
 
+@model_read()
 def live_seats() -> dict[str, dict]:
     """The saved placements, as the GPU and RAM numbers on their buttons."""
+    from neuralcomic import residency
+
     if _SAMPLE_BUDGET is not None:
         _vram, free_vram, _ram, free_ram = _SAMPLE_BUDGET
     else:
         _vram, free_vram, _ram, free_ram = budget_memory()
+    card = int((residency.watch_sample() or {}).get("total_vram") or 0)
     found: dict[str, dict] = {}
     for role in ("text", "image", "voice", "music"):
         try:
@@ -553,6 +644,10 @@ def live_seats() -> dict[str, dict]:
             cpu_only=option.cpu_only,
             builtin=option.builtin,
             splits=option.splits,
+            peak=residency.peak_of(role, option.id, device),
+            role=role,
+            model_id=option.id,
+            total_vram=card,
         )
         found[role] = {
             "gpu": int(info["gpu_bytes"]),
@@ -564,32 +659,38 @@ def live_seats() -> dict[str, dict]:
 
 def current_schedule() -> dict:
     """Pack the saved choice into the free memory on this PC."""
-    picture = memory_picture()
+    # live_seats may collect the first reading. Use that picture, not the
+    # empty one from before it was collected.
+    return _pack(live_seats(), memory_picture())
+
+
+def _pack(seats: dict[str, dict], picture: dict) -> dict:
     vram = picture.get("vram") or {}
     ram = picture.get("ram") or {}
     return schedule(
-        live_seats(),
+        seats,
         vram_room=max(0, int(vram.get("total") or 0) - int(vram.get("others") or 0)),
         ram_room=max(0, int(ram.get("total") or 0) - int(ram.get("others") or 0)),
     )
 
 
+def _menu_key(engine: str, builtin: bool, weight: int, title: str) -> tuple:
+    if engine == "none":
+        return (0, 0, "")
+    # A download whose size is still unknown sorts after the sized models.
+    if weight <= 0 and not builtin:
+        return (2, 0, title.casefold())
+    return (1, weight, title.casefold())
+
+
 def menu_order(options: list[CatalogModel]) -> list[CatalogModel]:
     """None first, then every model from the smallest file to the largest."""
-
-    def key(item: CatalogModel) -> tuple:
-        if item.engine == "none":
-            return (0, 0, "")
-        # A download whose size is still unknown sorts after the sized models.
-        if item.weight <= 0 and not item.builtin:
-            return (2, 0, item.title.casefold())
-        return (1, item.weight, item.title.casefold())
-
-    return sorted(options, key=key)
+    return sorted(options, key=lambda item: _menu_key(item.engine, item.builtin, item.weight, item.title))
 
 
 def _by_id(role: str) -> dict[str, CatalogModel]:
-    return {item.id: item for item in _catalog() if item.role == role}
+    with model_read() as read:
+        return read.by_role.get(role, {})
 
 
 def _store() -> Path:
@@ -598,11 +699,10 @@ def _store() -> Path:
 
 def _read_raw() -> dict:
     path = _store()
-    if not path.is_file():
-        return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        with _choice_lock:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return {}
     return raw if isinstance(raw, dict) else {}
 
@@ -618,8 +718,12 @@ def _defaults() -> dict[str, dict]:
 
 
 def _saved() -> dict[str, dict]:
+    with model_read() as read:
+        return read.chosen
+
+
+def _decode_choices(raw: dict) -> dict[str, dict]:
     chosen = _defaults()
-    raw = _read_raw()
     for role in chosen:
         item = raw.get(role)
         if not isinstance(item, dict):
@@ -633,10 +737,9 @@ def _saved() -> dict[str, dict]:
             model_id = "qwen4-35b"
         if model_id and (model_id not in _by_id(role) or device not in DEVICES):
             continue
-        chosen[role] = {"id": model_id, "device": device if model_id else ""}
-        if role in HOLDS:
-            default = _defaults()[role]["hold"]
-            chosen[role]["hold"] = default if "hold" not in item else bool(item["hold"])
+        chosen[role].update(id=model_id, device=device if model_id else "")
+        if role in HOLDS and "hold" in item:
+            chosen[role]["hold"] = bool(item["hold"])
     # Music starts silent. An older save has no music row, and that stays quiet.
     if not chosen["music"].get("id") and "none" in _by_id("music"):
         chosen["music"] = {"id": "none", "device": "cpu", "hold": False}
@@ -661,9 +764,7 @@ def _write(chosen: dict) -> None:
             payload["stay"] = True
     elif raw.get("stay") is True:
         payload["stay"] = True
-    path = _store()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    write_json(_store(), payload, indent=2)
 
 
 _QUIET: tuple[int, int] | None = None
@@ -1125,7 +1226,10 @@ def _publish_sample() -> None:
     global _QUIET, _SAMPLE_BUDGET, _SAMPLE_GENERATION
     free_vram, next_vram, free_ram, next_ram = _read_memory()
     shown_vram, shown_ram, _QUIET = shown_budget(
-        next_vram, next_ram, _QUIET, busy=_scene_busy(),
+        next_vram,
+        next_ram,
+        _QUIET,
+        busy=_scene_busy(),
     )
     _SAMPLE_BUDGET = (free_vram, shown_vram, free_ram, shown_ram)
     _SAMPLE_GENERATION += 1
@@ -1168,7 +1272,7 @@ def _read_memory() -> tuple[int, int, int, int]:
     except Exception:
         _DETAILS = {"vram": "", "ram": ""}
     live = _tools_live(pids)
-    held_vram = max(tool_vram_bytes(_gpu_rows(), pids), counter_vram)
+    held_vram = max(tool_vram_bytes(_gpu_rows(), pids), counter_vram) if pids else counter_vram
     held_vram = claim_ours(vram_total, vram_free, held_vram, live, "vram")
     held_ram = claim_ours(ram_total, ram_free, held_ram, live, "ram")
     _LAST_SAMPLE = {
@@ -1206,14 +1310,15 @@ def memory_picture() -> dict[str, dict[str, int | str]]:
     return {"vram": side("vram"), "ram": side("ram")}
 
 
-def _commit_room() -> int:
+def _commit_room(watch: dict | None = None) -> int:
     """Commit a new model can still take, including memory this game already holds."""
     from neuralcomic import residency
 
     room = residency.read_room()
     if room is None:
         return _UNMEASURED_ROOM
-    watch = residency.watch_sample() or {}
+    if watch is None:
+        watch = residency.watch_sample() or {}
     ours = max(0, int(watch.get("our_commit") or 0))
     return max(0, room.free_commit) + ours
 
@@ -1223,11 +1328,15 @@ def budget_memory() -> tuple[int, int, int, int]:
     global _QUIET
     free_vram, next_vram, free_ram, next_ram = free_memory()
     shown_vram, shown_ram, _QUIET = shown_budget(
-        next_vram, next_ram, _QUIET, busy=_scene_busy(),
+        next_vram,
+        next_ram,
+        _QUIET,
+        busy=_scene_busy(),
     )
     return free_vram, shown_vram, free_ram, shown_ram
 
 
+@model_read()
 def active(role: str) -> CatalogModel:
     pinned = _pinned()
     if pinned is not None:
@@ -1240,6 +1349,7 @@ def active(role: str) -> CatalogModel:
     return option
 
 
+@model_read()
 def active_device(role: str) -> str:
     pinned = _pinned()
     if pinned is not None:
@@ -1248,14 +1358,16 @@ def active_device(role: str) -> str:
         device = str((_saved().get(role) or {}).get("device") or "")
     if device not in DEVICES:
         raise KeyError(role)
-    if device == "hybrid":
-        try:
-            option = active(role)
-        except KeyError:
-            option = None
-        if option is not None and not option.splits:
-            return "gpu"
-    return device
+    if device != "hybrid":
+        return device
+    try:
+        return _device_for(active(role), device)
+    except KeyError:
+        return device
+
+
+def _device_for(option: CatalogModel, device: str) -> str:
+    return "gpu" if device == "hybrid" and not option.splits else device
 
 
 def holds(role: str) -> bool:
@@ -1314,22 +1426,7 @@ def program_reason(option) -> str:
     return "The voice tool is not on this PC."
 
 
-def _size_text(option: CatalogModel) -> str:
-    if option.builtin:
-        return ""
-    amount = option.weight
-    if amount <= 0:
-        return "not on this PC"
-    return _gb(amount)
-
-
-def _label(option: CatalogModel) -> str:
-    quant = f" · {option.quant}" if option.quant else ""
-    size = _size_text(option)
-    tail = f" · {size}" if size else ""
-    return f"{option.name}{quant}{tail}"
-
-
+_sizes_lock = threading.Lock()
 _sizes_running = False
 
 
@@ -1338,141 +1435,145 @@ def _ensure_remote_sizes() -> bool:
     global _sizes_running
     from neuralcomic.models import prefetch_remote_sizes, remote_sizes_known
 
-    catalog = _catalog()
+    with model_read() as read:
+        catalog = read.catalog
     if remote_sizes_known(catalog):
         return True
-    if not _sizes_running:
+    with _sizes_lock:
+        if _sizes_running:
+            return False
         _sizes_running = True
 
-        def run() -> None:
-            global _sizes_running
-            try:
-                prefetch_remote_sizes(catalog)
-            finally:
+    def run() -> None:
+        global _sizes_running
+        try:
+            prefetch_remote_sizes(catalog)
+        finally:
+            with _sizes_lock:
                 _sizes_running = False
 
+    try:
         threading.Thread(target=run, daemon=True, name="neuralcomic-sizes").start()
+    except RuntimeError:
+        with _sizes_lock:
+            _sizes_running = False
+        raise
     return False
+
+
+def _menu_model(option: CatalogModel, room_vram: int, room_ram: int, card: int) -> dict:
+    """Read file-backed properties once for all placements, labels and sorting."""
+    from neuralcomic import residency
+
+    weight = option.weight
+    present = option.present
+    note = "" if present else option.absent_reason()
+    needs_tool = program_missing(option)
+    size = "" if option.builtin else (_gb(weight) if weight > 0 else "not on this PC")
+    label = " · ".join(part for part in (option.name, option.quant, size) if part)
+    devices = []
+    device_ids = ("cpu",) if option.engine == "none" else DEVICES
+    for device in device_ids:
+        recorded = residency.peak_of(option.role, option.id, device)
+        info = describe(
+            option.kind,
+            weight,
+            device,
+            room_vram,
+            room_ram,
+            present=present,
+            cpu_only=option.cpu_only,
+            builtin=option.builtin,
+            splits=option.splits,
+            peak=recorded,
+            role=option.role,
+            model_id=option.id,
+            total_vram=card,
+        )
+        if info["fits"] and not present:
+            info["reason"] = note
+        elif present and needs_tool:
+            info["ok"] = False
+            info["reason"] = program_reason(option)
+        need_commit, need_vram = residency.ask_for(
+            weight,
+            device,
+            card or room_vram,
+            recorded,
+            role=option.role,
+            model_id=option.id,
+        )
+        devices.append(
+            {
+                "id": device,
+                "label": DEVICE_LABELS[device],
+                **info,
+                "commit_bytes": need_commit,
+                "vram_need": need_vram,
+                "gpu": _gb(info["gpu_bytes"]) if info["gpu_bytes"] else "",
+                "ram": _gb(info["ram_bytes"]) if info["ram_bytes"] else "",
+                **timings.clock(option.role, option.id, device),
+            }
+        )
+    return {
+        "id": option.id,
+        "name": option.name,
+        "title": option.title,
+        "quant": option.quant,
+        "bytes": weight,
+        "size": size,
+        "label": label,
+        "present": present,
+        "downloadable": option.downloadable,
+        "needs_tool": needs_tool,
+        "removable": config.library.can_remove(option),
+        "builtin": option.builtin,
+        "cpu_only": option.cpu_only,
+        "engine": option.engine,
+        "note": note,
+        "tag": option.tag,
+        "devices": devices,
+    }
+
+
+def _menu_roles(catalog: list[CatalogModel], room_vram: int, room_ram: int, card: int) -> list[dict]:
+    chosen = _saved()
+    roles = []
+    for role, title in (("text", "Story"), ("image", "Art"), ("voice", "Voice"), ("music", "Music")):
+        current = chosen[role]
+        selected = {"id": "", "device": "", "label": "", "hold": holds(role)}
+        models = []
+        for option in catalog:
+            if option.role != role:
+                continue
+            model = _menu_model(option, room_vram, room_ram, card)
+            models.append(model)
+            if option.id == current.get("id"):
+                device = _device_for(option, str(current.get("device") or ""))
+                selected.update(id=option.id, device=device if device in DEVICES else "", label=model["label"])
+        models.sort(key=lambda row: _menu_key(row["engine"], row["builtin"], row["bytes"], row["title"]))
+        roles.append({"id": role, "title": title, "selected": selected, "models": models})
+    return roles
 
 
 def snapshot() -> dict:
     from neuralcomic import residency
 
-    sizes_ready = _ensure_remote_sizes()
-    ready = _SAMPLE_BUDGET is not None
-    if ready:
-        _vram, vram_next, _ram, ram_next = _SAMPLE_BUDGET
-    else:
-        vram_next = ram_next = 0
-    room_vram = vram_next if ready else _UNMEASURED_ROOM
-    # Physical RAM still has room after the file. The loader is refused on
-    # commit, which is the smaller number, so the menu uses that.
-    room_ram = _commit_room() if ready else _UNMEASURED_ROOM
-    chosen = _saved()
-    watch = residency.watch_sample()
-    card = int((watch or {}).get("total_vram") or 0)
-    roles = []
-    for role, title in (("text", "Story"), ("image", "Art"), ("voice", "Voice"), ("music", "Music")):
-        models = []
-        for option in menu_order([item for item in _catalog() if item.role == role]):
-            devices = []
-            device_ids = ("cpu",) if option.engine == "none" else DEVICES
-            for device in device_ids:
-                recorded = residency.peak_of(role, option.id, device)
-                info = describe(
-                    option.kind,
-                    option.weight,
-                    device,
-                    room_vram,
-                    room_ram,
-                    present=option.present,
-                    cpu_only=option.cpu_only,
-                    builtin=option.builtin,
-                    splits=option.splits,
-                    peak=recorded,
-                    role=role,
-                    model_id=option.id,
-                    total_vram=card,
-                )
-                if info["fits"] and not option.present:
-                    info["reason"] = option.absent_reason()
-                elif option.present and program_missing(option):
-                    info["ok"] = False
-                    info["reason"] = program_reason(option)
-                need_commit, need_vram = residency.ask_for(
-                    option.weight,
-                    device,
-                    card or room_vram,
-                    recorded,
-                    role=role,
-                    model_id=option.id,
-                )
-                devices.append(
-                    {
-                        "id": device,
-                        "label": DEVICE_LABELS[device],
-                        "ok": info["ok"],
-                        "fits": info["fits"],
-                        "supported": info["supported"],
-                        "reason": info["reason"],
-                        "gpu_bytes": info["gpu_bytes"],
-                        "ram_bytes": info["ram_bytes"],
-                        "commit_bytes": need_commit,
-                        "vram_need": need_vram,
-                        "gpu": _gb(info["gpu_bytes"]) if info["gpu_bytes"] else "",
-                        "ram": _gb(info["ram_bytes"]) if info["ram_bytes"] else "",
-                        **timings.clock(role, option.id, device),
-                    }
-                )
-            models.append(
-                {
-                    "id": option.id,
-                    "name": option.name,
-                    "title": option.title,
-                    "quant": option.quant,
-                    "bytes": option.weight,
-                    "size": _size_text(option),
-                    "label": _label(option),
-                    "present": option.present,
-                    "downloadable": option.downloadable,
-                    "needs_tool": program_missing(option),
-                    "removable": config.library.can_remove(option),
-                    "builtin": option.builtin,
-                    "cpu_only": option.cpu_only,
-                    "engine": option.engine,
-                    "note": "" if option.present else option.absent_reason(),
-                    "tag": option.tag,
-                    "devices": devices,
-                }
-            )
-        current = chosen[role]
-        known = _by_id(role)
-        current_option = known.get(str(current.get("id") or ""))
-        device = str(current.get("device") or "")
-        if current_option and device == "hybrid" and not current_option.splits:
-            device = "gpu"
-        roles.append(
-            {
-                "id": role,
-                "title": title,
-                "selected": {
-                    "id": current_option.id if current_option else "",
-                    "device": device if current_option and device in DEVICES else "",
-                    "label": _label(current_option) if current_option else "",
-                    "hold": holds(role),
-                },
-                "models": models,
-            }
-        )
+    with model_read() as read:
+        sizes_ready = _ensure_remote_sizes()
+        budget = _SAMPLE_BUDGET
+        generation = _SAMPLE_GENERATION
+        picture = memory_picture()
+        ready = budget is not None
+        vram_next, ram_next = (budget[1], budget[3]) if budget else (0, 0)
+        watch = residency.watch_sample()
+        card = int((watch or {}).get("total_vram") or 0)
+        # The loader is refused on commit, even if physical RAM is available.
+        room_ram = _commit_room(watch or {}) if ready else _UNMEASURED_ROOM
+        room_vram = vram_next if ready else _UNMEASURED_ROOM
+        roles = _menu_roles(read.catalog, room_vram, room_ram, card)
+        running = text_running()
     fetch = config.library.status()
-    picture = memory_picture()
-    vram_side = picture.get("vram") or {}
-    ram_side = picture.get("ram") or {}
-    packed = schedule(
-        seats_from_roles(roles),
-        vram_room=max(0, int(vram_side.get("total") or 0) - int(vram_side.get("others") or 0)),
-        ram_room=max(0, int(ram_side.get("total") or 0) - int(ram_side.get("others") or 0)),
-    )
     return {
         "vram_next_bytes": vram_next,
         "ram_next_bytes": ram_next,
@@ -1483,13 +1584,12 @@ def snapshot() -> dict:
         "roles": roles,
         "sizes_ready": sizes_ready,
         "recommend": {
-            role["id"]: recommendations(role["models"]) if ready else {"speed": "", "quality": ""}
-            for role in roles
+            role["id"]: recommendations(role["models"]) if ready else {"speed": "", "quality": ""} for role in roles
         },
-        "schedule": packed,
-        "text_running": text_running(),
+        "schedule": _pack(seats_from_roles(roles), picture),
+        "text_running": running,
         "memory_ready": ready,
-        "memory_at": _SAMPLE_GENERATION,
+        "memory_at": generation,
         "setup": suggested_setup(roles, picture),
         "fetch": {
             "downloading": bool(fetch["downloading"]),
@@ -1513,12 +1613,12 @@ def require_choice(role: str, model_id: str, device: str) -> None:
     option = options[model_id]
     from neuralcomic import residency
 
+    watch = residency.watch_sample()
     if _SAMPLE_BUDGET is not None:
         _vram, vram_next, _ram, _ram_next = _SAMPLE_BUDGET
-        free_ram = _commit_room()
+        free_ram = _commit_room(watch or {})
     else:
         _vram, vram_next, _ram, free_ram = budget_memory()
-    watch = residency.watch_sample()
     card = int((watch or {}).get("total_vram") or 0)
     if option.builtin and not option.cpu_only:
         ok, reason = True, ""
@@ -1546,14 +1646,15 @@ def require_choice(role: str, model_id: str, device: str) -> None:
         raise ValueError(reason or "That placement does not fit.")
 
 
-def select(role: str, model_id: str, device: str) -> dict:
+def select(role: str, model_id: str, device: str, *, hold: bool | None = None) -> dict:
     require_choice(role, model_id, device)
-    chosen = _saved()
-    entry = {"id": model_id, "device": device}
-    if role in HOLDS:
-        entry["hold"] = chosen[role].get("hold") is not False
-    chosen[role] = entry
-    _write(chosen)
+    with _choice_lock:
+        chosen = _saved()
+        entry = {"id": model_id, "device": device}
+        if role in HOLDS:
+            entry["hold"] = chosen[role].get("hold") is not False if hold is None else hold
+        chosen[role] = entry
+        _write(chosen)
     log.info("next %s model is %s on %s", role, model_id, device)
     return snapshot()
 
@@ -1579,13 +1680,14 @@ def delete_model(role: str, model_id: str) -> dict:
         if (loaded and loaded[0] == model_id) or selected == model_id:
             llm.stop()
     config.library.delete_entry(option)
-    chosen = _saved()
-    if chosen.get(role, {}).get("id") == model_id:
-        blank = {"id": "", "device": ""}
-        if role in HOLDS:
-            blank["hold"] = chosen[role].get("hold") is not False
-        chosen[role] = blank
-        _write(chosen)
+    with _choice_lock:
+        chosen = _saved()
+        if chosen.get(role, {}).get("id") == model_id:
+            blank = {"id": "", "device": ""}
+            if role in HOLDS:
+                blank["hold"] = chosen[role].get("hold") is not False
+            chosen[role] = blank
+            _write(chosen)
     log.info("removed %s model %s", role, model_id)
     return snapshot()
 
@@ -1819,7 +1921,9 @@ def _drain_downloads() -> None:
     global _fetch_running
     while True:
         with _fetch_guard:
-            key = next((item for item in _fetch_order if (_fetch_progress.get(item) or {}).get("state") == "waiting"), None)
+            key = next(
+                (item for item in _fetch_order if (_fetch_progress.get(item) or {}).get("state") == "waiting"), None
+            )
             if key is None:
                 _fetch_running = False
                 _publish_fetch()
@@ -1980,9 +2084,8 @@ def start_download(role: str, model_id: str) -> dict:
 
 
 def set_stay(stay: bool) -> dict:
-    chosen = _saved()
-    chosen["stay"] = bool(stay)
-    _write(chosen)
+    with _choice_lock:
+        _write({"stay": bool(stay)})
     log.info("models %s between writing and drawing", "stay loaded" if stay else "take turns")
     return snapshot()
 
@@ -1990,8 +2093,9 @@ def set_stay(stay: bool) -> dict:
 def set_hold(role: str, hold: bool) -> dict:
     if role not in HOLDS:
         raise ValueError("The story finishes before the scene opens.")
-    chosen = _saved()
-    chosen[role]["hold"] = bool(hold)
-    _write(chosen)
+    with _choice_lock:
+        chosen = _saved()
+        chosen[role]["hold"] = bool(hold)
+        _write(chosen)
     log.info("next %s %s the scene", role, "holds" if hold else "catches up with")
     return snapshot()

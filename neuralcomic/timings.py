@@ -9,27 +9,35 @@ estimate. Only finished work is recorded, and the last five are kept.
 from __future__ import annotations
 
 import json
+import logging
+import math
 import threading
 import time
+from functools import lru_cache
+from pathlib import Path
 
 from neuralcomic import config
+from neuralcomic.json_store import write_json
 
+log = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 _KEEP = 5
 
-
-_scene_override = None
-_compact_override = None
-
-
-def _scene_path():
-    root = _scene_override or config.SAVES
-    return root / "timings.json"
+_scene_override: Path | None = None
+_compact_override: Path | None = None
+_model_override: Path | None = None
 
 
-def _compact_path():
-    root = _compact_override or config.SAVES
-    return root / "compaction.json"
+def _scene_path() -> Path:
+    return (_scene_override or config.SAVES) / "timings.json"
+
+
+def _compact_path() -> Path:
+    return (_compact_override or config.SAVES) / "compaction.json"
+
+
+def _model_path() -> Path:
+    return (_model_override or config.SAVES) / "model-timings.json"
 
 
 def _numbers(raw) -> list[float]:
@@ -39,24 +47,19 @@ def _numbers(raw) -> list[float]:
     for item in raw:
         try:
             number = float(item)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
-        if number > 0:
+        if math.isfinite(number) and number > 0:
             values.append(number)
     return values[-_KEEP:]
 
 
-def _read_keyed(path) -> dict[str, list[float]]:
-    """Samples grouped by the selection that produced them.
-
-    An older file that is one bare list is not tied to a model or a
-    placement, so it is left unused.
-    """
-    if not path.is_file():
-        return {}
+@lru_cache(maxsize=3)
+def _samples(path: Path, modified_ns: int, size: int) -> dict[str, list[float]]:
+    """Parse once per file revision, not once per placement on every menu poll."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except ValueError:
         return {}
     if not isinstance(data, dict):
         return {}
@@ -68,102 +71,57 @@ def _read_keyed(path) -> dict[str, list[float]]:
     return found
 
 
-def _write_keyed(path, data: dict[str, list[float]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data), encoding="utf-8")
+def _read_keyed(path: Path) -> dict[str, list[float]]:
+    try:
+        stat = path.stat()
+        return _samples(path, stat.st_mtime_ns, stat.st_size)
+    except FileNotFoundError:
+        return {}
+
+
+def _record(path: Path, samples: dict[str, float], *, minimum: float = 0.05) -> None:
+    """Publish related samples together. Timing is optional, even on a full disk."""
+    valid = {k: round(v, 2) for k, v in samples.items() if k and math.isfinite(v) and v > minimum}
+    if not valid:
+        return
+    with _LOCK:
+        try:
+            data = _read_keyed(path).copy()
+            for key, seconds in valid.items():
+                data[key] = [*data.get(key, []), seconds][-_KEEP:]
+            write_json(path, data)
+            _samples.cache_clear()
+        except OSError:
+            log.warning("Could not save %s", path, exc_info=True)
+
+
+def _history(path: Path) -> dict[str, list[float]]:
+    with _LOCK:
+        try:
+            return _read_keyed(path)
+        except OSError:
+            return {}
 
 
 def remember(seconds: float, key: str) -> None:
-    if seconds <= 1 or not key:
-        return
-    with _LOCK:
-        path = _scene_path()
-        data = _read_keyed(path)
-        values = data.get(key, [])
-        values.append(round(float(seconds), 2))
-        data[key] = values[-_KEEP:]
-        _write_keyed(path, data)
+    _record(_scene_path(), {key: seconds}, minimum=1)
 
 
 def average(key: str) -> float | None:
-    with _LOCK:
-        values = _read_keyed(_scene_path()).get(key, [])
-    if not values:
-        return None
-    return sum(values) / len(values)
+    return _average_of(_history(_scene_path()), key)
 
 
 def remember_compact(seconds: float, key: str) -> None:
     """How long a finished summary pass took for this text model and placement."""
-    if seconds <= 0.05 or not key:
-        return
-    with _LOCK:
-        path = _compact_path()
-        data = _read_keyed(path)
-        values = data.get(key, [])
-        values.append(round(float(seconds), 2))
-        data[key] = values[-_KEEP:]
-        _write_keyed(path, data)
+    _record(_compact_path(), {key: seconds})
 
 
 def compact_average(key: str) -> float | None:
-    with _LOCK:
-        values = _read_keyed(_compact_path()).get(key, [])
-    if not values:
-        return None
-    return sum(values) / len(values)
-
-
-_model_override = None
-
-
-def _model_path():
-    root = _model_override or config.SAVES
-    return root / "model-timings.json"
+    return _average_of(_history(_compact_path()), key)
 
 
 def _model_key(role: str, model_id: str, device: str) -> str:
     return f"{role}:{model_id}:{device}"
-
-
-def _read_models() -> dict[str, list[float]]:
-    path = _model_path()
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    found: dict[str, list[float]] = {}
-    for key, raw in data.items():
-        if not isinstance(raw, list):
-            continue
-        values = []
-        for item in raw:
-            try:
-                number = float(item)
-            except (TypeError, ValueError):
-                continue
-            if number > 0:
-                values.append(number)
-        if values:
-            found[str(key)] = values[-_KEEP:]
-    return found
-
-
-def _append(key: str, seconds: float) -> None:
-    if seconds <= 0.05 or not key:
-        return
-    with _LOCK:
-        data = _read_models()
-        values = data.get(key, [])
-        values.append(round(float(seconds), 2))
-        data[key] = values[-_KEEP:]
-        path = _model_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data), encoding="utf-8")
 
 
 def _average_of(data: dict[str, list[float]], key: str) -> float | None:
@@ -175,27 +133,22 @@ def _average_of(data: dict[str, list[float]], key: str) -> float | None:
 
 def remember_load(role: str, model_id: str, device: str, seconds: float) -> None:
     """Remember one whole run, or a story-model startup. The last five are kept."""
-    _append(_model_key(role, model_id, device), seconds)
+    _record(_model_path(), {_model_key(role, model_id, device): seconds})
 
 
 def remember_work(role: str, model_id: str, device: str, seconds: float) -> None:
     """Remember the result after the weights were ready. The last five are kept."""
-    _append(f"{_model_key(role, model_id, device)}:work", seconds)
+    _record(_model_path(), {f"{_model_key(role, model_id, device)}:work": seconds})
 
 
 def remember_parts(role: str, model_id: str, device: str, load: float, work: float) -> None:
     """Remember a run that reported when its weights were ready, then the result."""
     key = _model_key(role, model_id, device)
-    _append(f"{key}:load", load)
-    _append(f"{key}:work", work)
+    _record(_model_path(), {f"{key}:load": load, f"{key}:work": work})
 
 
 def load_average(role: str, model_id: str, device: str) -> float | None:
-    with _LOCK:
-        values = _read_models().get(_model_key(role, model_id, device), [])
-    if not values:
-        return None
-    return sum(values) / len(values)
+    return _average_of(_history(_model_path()), _model_key(role, model_id, device))
 
 
 def clock(role: str, model_id: str, device: str) -> dict:
@@ -206,27 +159,11 @@ def clock(role: str, model_id: str, device: str) -> dict:
     whole step, so it is not added on top of a new load.
     """
     key = _model_key(role, model_id, device)
-    with _LOCK:
-        data = _read_models()
+    data = _history(_model_path())
     legacy = _average_of(data, key)
-    split_load = _average_of(data, f"{key}:load")
+    load = legacy if role == "text" else _average_of(data, f"{key}:load")
     work = _average_of(data, f"{key}:work")
-    if role == "text":
-        load = legacy
-        if load is not None and work is not None:
-            step = load + work
-        elif work is not None:
-            step = work
-        else:
-            step = load
-    else:
-        load = split_load
-        if load is not None and work is not None:
-            step = load + work
-        elif work is not None:
-            step = work
-        else:
-            step = legacy
+    step = legacy if work is None else (load or 0.0) + work
     return {"load_seconds": load, "work_seconds": work, "step_seconds": step}
 
 
@@ -244,7 +181,7 @@ class ReadyWatch:
         self.ready_at: float | None = None
 
     def on_output(self, line: str) -> None:
-        if self.marker in line:
+        if self.ready_at is None and self.marker in line:
             self.ready_at = time.monotonic()
 
     def finish(self, role: str, model_id: str, device: str) -> None:

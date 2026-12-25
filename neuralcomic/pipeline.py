@@ -4,31 +4,29 @@ The story is written first. A model stays up while the next one starts only
 when the live memory check says both fit. The check stops whichever resident
 comes back fastest. A GPU loop runs after the page.
 
-A model the scene waits for runs first. One the scene does not wait for
-starts after that, so it does not hold the opening back. A scene keeps the
-models, placements, and switch it started with. A change made while it is
-running, or while a model is still loading, is saved for the next scene.
+Media generation is coordinated by scene_media. A scene keeps the models,
+placements, and switches it started with. A change made while it is running
+or while a model is still loading is saved for the next scene.
 """
 
 from __future__ import annotations
 
-import contextvars
 import logging
 import secrets
 import threading
 import time
-from pathlib import Path
+from contextlib import contextmanager
 
-from neuralcomic import config, director, residency, runtime_models, session_store, timings
+from neuralcomic import config, director, residency, runtime_models, scene_media, session_store, timings
 from neuralcomic.engines import image as image_engine
-from neuralcomic.engines import music as music_engine
 from neuralcomic.engines import proc
-from neuralcomic.engines import speech as speech_engine
 from neuralcomic.engines.llm import engine as llm
+from neuralcomic.scene_media import PipelineCancelled, check_cancelled, player_cancelled
 
 log = logging.getLogger("neuralcomic.pipeline")
 
 _turn_lock = threading.Lock()
+_active_id: str | None = None
 _llm_lock = threading.Lock()
 model_gate = threading.RLock()
 _tail_lock = threading.Lock()
@@ -46,69 +44,38 @@ class TurnBusy(RuntimeError):
     pass
 
 
-def _begin_scene(session_id: str | None, *, fresh: bool, wait: bool = False) -> None:
-    """Own the turn and freeze the models this scene will use.
+@contextmanager
+def _turn(session_id: str, *, wait: bool = False):
+    """One owner from model selection through the last media checkpoint.
 
-    A choice made while narration or music is still catching up waits for
-    that work to finish, then starts. The loading bar already includes it.
+    Never wait for a previous turn while holding model_gate: the previous
+    owner may need it to apply a queued choice before releasing the turn.
     """
-
-    def claim() -> None:
-        _enter_turn(session_id, fresh=fresh)
-        runtime_models.pin_scene(runtime_models.scene_choice())
-        residency.set_phase("write")
-
-    if wait:
-        _turn_lock.acquire()
-        with model_gate:
-            if _text_loading:
-                _turn_lock.release()
-                raise TurnBusy("The story model is still loading.")
-            try:
-                claim()
-            except Exception:
-                _turn_lock.release()
-                raise
-    else:
+    global _active_id
+    if not _turn_lock.acquire(blocking=wait):
+        raise TurnBusy("A scene is already being made.")
+    try:
         with model_gate:
             if _text_loading:
                 raise TurnBusy("The story model is still loading.")
-            if not _turn_lock.acquire(blocking=False):
-                raise TurnBusy("A scene is already being made.")
-            try:
-                claim()
-            except Exception:
-                _turn_lock.release()
-                raise
-    try:
-        _use_scene_tactic()
-    except Exception:
-        runtime_models.clear_scene_pin()
-        _leave_turn()
-        _turn_lock.release()
-        raise
-
-
-def _use_scene_tactic() -> None:
-    """Keep a server that is already up.
-
-    The memory check decides who leaves, at the moment the next model
-    starts. Closing the art server here used to follow a plan made from
-    file sizes, and that plan stayed wrong once another program moved.
-    """
-    return
-
-
-def _end_scene() -> None:
-    """Save choices for the next scene. Leave resident models to that scene."""
-    _clear_background()
-    residency.set_phase("idle")
-    runtime_models.clear_scene_pin()
-    try:
-        flush_queued_text(ignore_turn=True)
+            if proc.closing() or (wait and proc.cancelled()):
+                raise PipelineCancelled("cancelled")
+            _active_id = session_id
+            proc.clear_cancel()
+            with runtime_models.model_read():
+                runtime_models.pin_scene(runtime_models.scene_choice())
+            # Eviction belongs to residency at load time, not the UI's forecast.
+            residency.set_phase("write")
+        yield
     finally:
-        _leave_turn()
-        _turn_lock.release()
+        try:
+            runtime_models.clear_scene_pin()
+            _clear_background()
+            residency.set_phase("idle")
+            flush_queued_text(ignore_turn=True)
+        finally:
+            _active_id = None
+            _turn_lock.release()
 
 
 def reserve_text_load() -> None:
@@ -128,28 +95,8 @@ def release_text_load() -> None:
         flush_queued_text()
 
 
-class PipelineCancelled(RuntimeError):
-    pass
-
-
-_active_id: str | None = None
-
-
-def _raise_if_cancelled() -> None:
-    if proc.cancelled():
-        raise PipelineCancelled("cancelled")
-
-
 def turn_busy() -> bool:
     return _turn_lock.locked()
-
-
-def spawn(name: str, target, *args) -> threading.Thread:
-    """Start work that keeps the models the scene opened with."""
-    context = contextvars.copy_context()
-    worker = threading.Thread(target=context.run, args=(target, *args), name=name)
-    worker.start()
-    return worker
 
 
 def themes_busy() -> bool:
@@ -204,55 +151,45 @@ def clear_queued_text() -> None:
 def flush_queued_text(*, ignore_turn: bool = False) -> None:
     """Start a story model that was chosen while another request was still running."""
     global _queued_text
-    if proc.closing():
-        with _text_queue_lock:
-            _queued_text = None
-        return
-    with _text_queue_lock:
-        pending = _queued_text
-        _queued_text = None
-    if pending is None:
-        return
-    still_busy = themes_busy() or styles_busy() or _llm_lock.locked() or _text_loading
-    if not ignore_turn:
-        still_busy = still_busy or turn_busy() or _story_gap.running()
-    if still_busy:
-        with _text_queue_lock:
-            if _queued_text is None:
-                _queued_text = pending
-            elif pending[2]:
-                model_id, device, _refresh = _queued_text
-                _queued_text = (model_id, device, True)
-        return
-    model_id, device, refresh = pending
-    try:
-        current = (runtime_models.active("text").id, runtime_models.active_device("text"))
-    except KeyError:
-        current = ("", "")
-    if (model_id, device) != current:
-        try:
-            runtime_models.select("text", model_id, device)
-        except ValueError:
-            log.exception("queued story model was not applied")
+    with model_gate:
+        if proc.closing():
+            clear_queued_text()
             return
-        llm.stop()
-        reserve_text_load()
+        if themes_busy() or styles_busy() or _llm_lock.locked() or _text_loading:
+            return
+        if not ignore_turn and (turn_busy() or _story_gap.running()):
+            return
+        with _text_queue_lock:
+            pending = _queued_text
+            _queued_text = None
+        if pending is None:
+            return
+        model_id, device, refresh = pending
         try:
+            current = (runtime_models.active("text").id, runtime_models.active_device("text"))
+        except KeyError:
+            current = ("", "")
+        changed = (model_id, device) != current
+        if changed:
             try:
-                warm_text_model(block=True)
-            except Exception:
-                log.exception("queued story model did not start")
+                runtime_models.select("text", model_id, device)
+            except ValueError:
+                log.exception("queued story model was not applied")
                 return
+            reserve_text_load()
+    if changed:
+        try:
+            llm.stop()
+            warm_text_model(block=True)
+        except Exception:
+            log.exception("queued story model did not start")
+            return
         finally:
             release_text_load()
     if refresh:
         roll_themes()
     else:
         offer_themes()
-
-
-def warm_text_model(*, block: bool = False) -> None:
-    _warm_text_model(block=block)
 
 
 def cancelled() -> bool:
@@ -265,6 +202,7 @@ def blocks_delete(session_id: str) -> bool:
     return _story_gap.folding(session_id)
 
 
+@runtime_models.model_read()
 def scene_key() -> str:
     """The story, page, voice, and music models, each with the placement in use.
 
@@ -291,6 +229,7 @@ def until_shown(
     music: float = 0.0,
     hold_music: bool = False,
     music_after: bool = False,
+    voice_after_page: bool = False,
 ) -> float | None:
     """How long until the scene opens.
 
@@ -305,26 +244,10 @@ def until_shown(
     image = max(0.0, float(image))
     voice = max(0.0, float(voice))
     music = max(0.0, float(music))
-    held_image = image if hold_image else 0.0
-    held_voice = voice if hold_audio else 0.0
-    held_music = music if hold_music else 0.0
     free_image = 0.0 if hold_image else image
     free_voice = 0.0 if hold_audio else voice
     free_music = 0.0 if hold_music else music
-    if music_after and hold_music and hold_image:
-        blocking = max(held_voice, held_image + held_music)
-    elif music_after and hold_music:
-        blocking = max(held_voice, held_music)
-    else:
-        beside = held_music if not music_after else 0.0
-        blocking = max(held_image, held_voice, beside)
-    if music_after and not hold_music and not hold_image:
-        deferred = max(free_voice, free_image + free_music)
-    elif music_after and not hold_music:
-        deferred = max(free_voice, free_music)
-    else:
-        beside = free_music if not music_after else 0.0
-        deferred = max(free_image, free_voice, beside)
+    deferred = _blocking_span(free_image, free_voice, free_music, music_after, voice_after_page)
     opened = float(scene) - deferred
     if opened <= 1:
         return None
@@ -360,28 +283,26 @@ def _writing_seconds() -> float | None:
     return float(work)
 
 
-def _held_step(role: str) -> float:
-    """Time a seat adds before the next choice. A seat that does not hold the scene adds none."""
-    if not runtime_models.holds(role):
-        return 0.0
-    return _media_seconds(role)
-
-
-def _blocking_span(image: float, voice: float, music: float, music_after: bool) -> float:
+def _blocking_span(
+    image: float,
+    voice: float,
+    music: float,
+    music_after: bool,
+    voice_after_page: bool = False,
+) -> float:
     """How long the held pieces take together, after the story is written.
 
     Each argument is already zero when that seat does not hold the scene.
     A GPU loop follows the page. A CPU loop shares the page's moment.
+    Narration that does not fit beside the page follows the page.
     """
     image = max(0.0, float(image))
     voice = max(0.0, float(voice))
     music = max(0.0, float(music))
-    if music_after and music and image:
-        return max(voice, image + music)
-    if music_after and music:
-        return max(voice, music)
-    beside = music if not music_after else 0.0
-    return max(image, voice, beside)
+    draw = image + voice if voice_after_page else max(image, voice)
+    if music_after:
+        return draw + music if voice_after_page else max(voice, image + music)
+    return max(draw, music)
 
 
 def _music_after_page() -> bool:
@@ -392,6 +313,14 @@ def _music_after_page() -> bool:
     except KeyError:
         return False
     return option.engine != "none" and device != "cpu"
+
+
+def _voice_after_page() -> bool:
+    """True when the page and the narration do not fit on the card together."""
+    try:
+        return bool(runtime_models.scene_schedule().get("voice_after_page"))
+    except Exception:
+        return False
 
 
 def _image_cold_load() -> float:
@@ -423,7 +352,8 @@ def shown_seconds() -> float | None:
     bar blank. It must not stop the scene from starting.
     """
     try:
-        return _shown_seconds()
+        with runtime_models.model_read():
+            return _shown_seconds()
     except Exception:
         log.exception("could not estimate the scene")
         return None
@@ -431,13 +361,14 @@ def shown_seconds() -> float | None:
 
 def _shown_seconds() -> float | None:
     writing = _writing_seconds()
-    held = tuple(role for role in ("image", "voice", "music") if runtime_models.holds(role))
-    if writing is not None and all(_media_seconds(role) > 0 for role in held):
+    held = {role: _media_seconds(role) for role in runtime_models.HOLDS if runtime_models.holds(role)}
+    if writing is not None and all(seconds > 0 for seconds in held.values()):
         total = writing + _blocking_span(
-            _held_step("image"),
-            _held_step("voice"),
-            _held_step("music"),
+            held.get("image", 0),
+            held.get("voice", 0),
+            held.get("music", 0),
             _music_after_page(),
+            _voice_after_page(),
         )
         if total <= 1:
             return None
@@ -451,6 +382,7 @@ def _shown_seconds() -> float | None:
         _media_seconds("music"),
         runtime_models.holds("music"),
         _music_after_page(),
+        _voice_after_page(),
     )
     if opened is None:
         return None
@@ -459,29 +391,6 @@ def _shown_seconds() -> float | None:
     if total <= 1:
         return None
     return total
-
-
-def tail_seconds(image: float, voice: float, music: float, music_after: bool) -> float:
-    """How long the pieces still running will take after the choices are up.
-
-    A GPU loop starts once the page and the narration have joined.
-    A CPU loop is already running beside them.
-    """
-    image = max(0.0, float(image))
-    voice = max(0.0, float(voice))
-    music = max(0.0, float(music))
-    if music_after:
-        return max(image, voice) + music
-    return max(image, voice, music)
-
-
-def _piece_left(role: str, started: float | None, needed: bool, done: bool) -> float:
-    if not needed or done:
-        return 0.0
-    step = _media_seconds(role)
-    if step <= 0 or started is None:
-        return float(step)
-    return max(0.0, float(step) - (time.monotonic() - started))
 
 
 def _arm_background(seconds: float) -> None:
@@ -629,18 +538,6 @@ def shutdown() -> None:
     proc.stop_children()
 
 
-def _enter_turn(session_id: str | None, *, fresh: bool) -> None:
-    global _active_id
-    if fresh:
-        proc.clear_cancel()
-    _active_id = session_id
-
-
-def _leave_turn() -> None:
-    global _active_id
-    _active_id = None
-
-
 def _apply_scene_state(session: dict, scene: dict) -> None:
     session["state"] = director.apply_state(
         session.get("state") or [],
@@ -650,7 +547,8 @@ def _apply_scene_state(session: dict, scene: dict) -> None:
 
 
 def _require_assets() -> None:
-    missing = config.missing_assets()
+    with runtime_models.model_read():
+        missing = config.missing_assets()
     if missing:
         joined = ", ".join(missing)
         raise RuntimeError(
@@ -775,7 +673,7 @@ def _compress_if_needed(session: dict) -> None:
     try:
         raw = llm.chat(messages, max_tokens=800, temperature=0.3, allow_truncated=True)
     except Exception as exc:
-        if _player_cancelled(exc) or proc.cancelled():
+        if player_cancelled(exc) or proc.cancelled():
             raise PipelineCancelled("cancelled") from exc
         log.exception("story summary failed; older scenes stay in memory for now")
         return
@@ -862,21 +760,24 @@ class _StoryGap:
         try:
             while True:
                 with self._guard:
-                    if self._session_id != session_id:
+                    if self._thread is not threading.current_thread():
                         return
                 if not session_store.directory(session_id).is_dir():
                     return
                 with _llm_lock:
-                    if _turn_lock.locked():
-                        pass
-                    else:
+                    if not turn_busy():
+                        with self._guard:
+                            if self._thread is not threading.current_thread():
+                                return
                         self._work(session_id)
                         return
                 time.sleep(0.05)
         finally:
             with self._guard:
-                if self._session_id == session_id:
+                if self._thread is threading.current_thread():
                     self._folding = False
+                    self._thread = None
+                    self._started = None
             flush_queued_text()
 
     def _work(self, session_id: str) -> None:
@@ -912,577 +813,6 @@ def _settle_story(session_id: str) -> None:
     if not scenes or scenes[-1].get("ended"):
         return
     _story_gap.start(session_id, fold=_needs_fold(session))
-
-
-def piece_skipped(panel: dict, flag: str, engine_skips: bool) -> bool:
-    """True when this piece is off, or the player already left it out."""
-    return engine_skips or bool(panel.get(flag))
-
-
-def phase_work(*, page: bool, narration: bool, music: bool, music_on_card: bool) -> list[tuple[str, list[str]]]:
-    """The draw phase, then the score phase.
-
-    The page and the narration share the draw. A loop that needs the card
-    is the score, and it starts only after the draw has finished. A CPU
-    loop stays in the draw.
-    """
-    draw: list[str] = []
-    if page:
-        draw.append("page")
-    if narration:
-        draw.append("narration")
-    if music and not music_on_card:
-        draw.append("music")
-    steps: list[tuple[str, list[str]]] = []
-    if draw:
-        steps.append(("draw", draw))
-    if music and music_on_card:
-        steps.append(("score", ["music"]))
-    return steps
-
-
-def scene_waits(
-    need_image: bool,
-    need_audio: bool,
-    hold_image: bool,
-    hold_audio: bool,
-    image_done: bool,
-    audio_done: bool,
-    need_music: bool = False,
-    hold_music: bool = False,
-    music_done: bool = True,
-) -> bool:
-    """True while a held page, narration, or loop is still unfinished."""
-    if need_image and hold_image and not image_done:
-        return True
-    if need_audio and hold_audio and not audio_done:
-        return True
-    if need_music and hold_music and not music_done:
-        return True
-    return False
-
-
-def _joined(parts: list[str]) -> str:
-    if len(parts) <= 1:
-        return parts[0] if parts else ""
-    if len(parts) == 2:
-        return f"{parts[0]} and {parts[1]}"
-    return f"{', '.join(parts[:-1])}, and {parts[-1]}"
-
-
-def catchup_tracks(*, page=None, narration=None, music=None) -> dict:
-    """Wall-clock progress for each piece still running after the scene opens.
-
-    A piece is (started unix time or None, expected seconds). None means
-    that piece is not running.
-    """
-    tracks = {}
-    for name, piece in (("page", page), ("narration", narration), ("music", music)):
-        if piece is None:
-            continue
-        started, expected = piece
-        seconds = float(expected) if expected and float(expected) > 1 else None
-        tracks[name] = {"started": started, "expected_seconds": seconds}
-    return tracks
-
-
-def _catchup_detail(
-    need_image: bool,
-    need_audio: bool,
-    image_done: bool,
-    audio_done: bool,
-    need_music: bool = False,
-    music_done: bool = True,
-) -> str:
-    """What is still running after the scene has opened."""
-    parts = []
-    if need_image and not image_done:
-        parts.append("the page")
-    if need_audio and not audio_done:
-        parts.append("the narration")
-    if need_music and not music_done:
-        parts.append("the music")
-    if parts == ["the page"]:
-        return "The scene is open. The page is still being drawn."
-    if parts == ["the narration"]:
-        return "The scene is open. The narration is still being recorded."
-    if parts == ["the music"]:
-        return "The scene is open. The music is still being composed."
-    if not parts:
-        return "The scene is ready"
-    return f"The scene is open. {_joined(parts)} are still on their way."
-
-
-def _media_detail(need_image: bool, need_audio: bool, need_music: bool = False, *, done: bool) -> str:
-    """The work sharing this moment. A GPU loop is a later moment, so it is named on its own."""
-    if done:
-        if need_image and need_audio and need_music:
-            return "The page, narration, and music are ready"
-        if need_image and need_audio:
-            return "The page and narration are ready"
-        if need_image and need_music:
-            return "The page and music are ready"
-        if need_audio and need_music:
-            return "The narration and music are ready"
-        if need_image:
-            return "The page is ready"
-        if need_audio:
-            return "The narration is ready"
-        if need_music:
-            return "The music is ready"
-        return "The scene is ready"
-    parts = []
-    if need_image:
-        parts.append("drawing the page")
-    if need_audio:
-        parts.append("recording the narration")
-    if need_music:
-        parts.append("composing the music")
-    if not parts:
-        return "The scene is ready"
-    line = _joined(parts)
-    return line[0].upper() + line[1:]
-
-
-def _player_cancelled(exc: BaseException) -> bool:
-    return isinstance(exc, PipelineCancelled) or str(exc) == "cancelled"
-
-
-# The first narration can be a whole page. Later scenes only need a short
-# piece of that voice. Twelve seconds is the length the shared sample used.
-NARRATOR_SAMPLE_SECONDS = 12
-
-
-def _game_narrator(session: dict) -> tuple[Path, Path]:
-    root = session_store.directory(session["id"])
-    return root / "narrator.wav", root / "narrator.txt"
-
-
-def _wav_seconds(path: Path) -> float:
-    import wave
-
-    with wave.open(str(path), "rb") as handle:
-        rate = handle.getframerate() or 1
-        return handle.getnframes() / rate
-
-
-def _clip_wav(source: Path, dest: Path, seconds: float) -> None:
-    import wave
-
-    with wave.open(str(source), "rb") as handle:
-        rate = handle.getframerate() or 1
-        channels = handle.getnchannels()
-        width = handle.getsampwidth()
-        take = min(handle.getnframes(), int(seconds * rate))
-        frames = handle.readframes(take)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(dest), "wb") as handle:
-        handle.setnchannels(channels)
-        handle.setsampwidth(width)
-        handle.setframerate(rate)
-        handle.writeframes(frames)
-
-
-def _stored_narrator(session: dict) -> tuple[Path, str] | None:
-    wav, _text_path = _game_narrator(session)
-    if not speech_engine.audio_ready(wav):
-        return None
-    if _wav_seconds(wav) > NARRATOR_SAMPLE_SECONDS + 0.05:
-        _clip_wav(wav, wav, NARRATOR_SAMPLE_SECONDS)
-    return wav, ""
-
-
-def _heard_narrator(session: dict) -> tuple[Path, str] | None:
-    """A narration this game already played, when the saved voice clip is gone."""
-    root = session_store.directory(session["id"])
-    for index, scene in enumerate(session.get("scenes") or []):
-        prose = str(scene.get("prose") or "").strip()
-        wav = root / f"s{index}" / "p0.wav"
-        if prose and speech_engine.audio_ready(wav):
-            return wav, prose
-    return None
-
-
-def _remember_narrator(session: dict, wav: Path, prose: str) -> None:
-    dest, _text_path = _game_narrator(session)
-    _clip_wav(wav, dest, NARRATOR_SAMPLE_SECONDS)
-
-
-def _render(session: dict, scene_index: int, progress, *, start_clock: bool = False) -> None:
-    residency.set_phase("draw")
-    scene = session["scenes"][scene_index]
-    bible = session["bible"]
-    folder = session_store.scene_dir(session["id"], scene_index)
-    panel = scene["panels"][0]
-    image_path = folder / "p0.png"
-    audio_path = folder / "p0.wav"
-    relative_image = f"s{scene_index}/p0.png"
-    relative_audio = f"s{scene_index}/p0.wav"
-    reference = None
-    image_choice = runtime_models.active("image")
-    if image_choice.carries and director.should_carry_page(session["scenes"][:scene_index], bool(scene.get("fresh_page"))):
-        earlier = session_store.scene_dir(session["id"], scene_index - 1) / "p0.png"
-        if image_engine.image_ready(earlier):
-            reference = earlier
-    scene["page_carry"] = reference is not None
-    _raise_if_cancelled()
-    # The story is already written. The page, the narration, and a CPU loop
-    # share the wait when the scene is held for them. A piece that is not
-    # held starts after that wait, so it does not slow the opening. A GPU
-    # loop still needs the card to itself. None skips that piece.
-    music_path = folder / "music.wav"
-    relative_music = f"s{scene_index}/music.wav"
-    skip_image = piece_skipped(panel, "skip_image", runtime_models.active("image").engine == "none")
-    skip_audio = piece_skipped(panel, "skip_audio", runtime_models.active("voice").engine == "none")
-    music_choice = runtime_models.active("music")
-    # The weights can be chosen before the generator program is installed.
-    # A scene still opens. It keeps whatever loop is already playing.
-    skip_music = piece_skipped(
-        panel,
-        "skip_music",
-        music_choice.engine == "none" or (
-            music_choice.engine == "acestep" and not music_engine.music_program_ready(music_choice.id)
-        ),
-    )
-    if music_choice.engine == "acestep" and skip_music:
-        log.warning("music model is selected, and the ACE-Step program is not installed")
-    if skip_image:
-        panel["skip_image"] = True
-        panel.pop("image", None)
-    if skip_audio:
-        panel["skip_audio"] = True
-        panel.pop("audio", None)
-    if skip_music:
-        panel["skip_music"] = True
-        panel.pop("music", None)
-    if skip_image or skip_audio or skip_music:
-        session_store.save(session)
-    changed = False
-    if not skip_image and image_engine.claim_finished_page(image_path):
-        if panel.get("image") != relative_image:
-            panel["image"] = relative_image
-            changed = True
-        need_image = False
-    else:
-        need_image = not skip_image
-    if not skip_audio and speech_engine.audio_ready(audio_path):
-        if panel.get("audio") != relative_audio:
-            panel["audio"] = relative_audio
-            changed = True
-        need_audio = False
-    else:
-        need_audio = not skip_audio
-    if not skip_music and speech_engine.audio_ready(music_path) and music_engine.take_is_audible(music_path):
-        if panel.get("music") != relative_music:
-            panel["music"] = relative_music
-            changed = True
-        need_music = False
-    else:
-        if not skip_music and music_path.is_file() and not music_engine.take_is_audible(music_path):
-            music_path.unlink(missing_ok=True)
-        need_music = not skip_music
-    if changed:
-        session_store.save(session)
-    hold_image = runtime_models.holds("image")
-    hold_audio = runtime_models.holds("voice")
-    hold_music = runtime_models.holds("music")
-    try:
-        music_device = runtime_models.active_device("music")
-    except KeyError:
-        music_device = "gpu"
-    # The page and the narration are the draw phase. A GPU or mixed loop is
-    # the score phase after that. A CPU loop stays in the draw.
-    music_on_card = music_device != "cpu"
-    music_after_page = need_music and music_on_card
-    told = False
-    opened = False
-    outcome: dict[str, dict] = {}
-    starts = {"image": None, "audio": None, "music": None}
-    walls = {"image": None, "audio": None, "music": None}
-
-    def mark(slot: str) -> None:
-        if starts[slot] is None:
-            starts[slot] = time.monotonic()
-            walls[slot] = time.time()
-
-    def live_tracks() -> dict:
-        page_done_now = not need_image or "image" in outcome
-        audio_done_now = not need_audio or "audio" in outcome
-        music_done_now = not need_music or "music" in outcome
-        return catchup_tracks(
-            page=None if page_done_now else (walls["image"], _media_seconds("image")),
-            narration=None if audio_done_now else (walls["audio"], _media_seconds("voice")),
-            music=None if music_done_now else (walls["music"], _media_seconds("music")),
-        )
-
-    def open_detail() -> str:
-        return _catchup_detail(
-            need_image,
-            need_audio,
-            not need_image or "image" in outcome,
-            not need_audio or "audio" in outcome,
-            need_music,
-            not need_music or "music" in outcome,
-        )
-
-    def announce(detail: str) -> None:
-        nonlocal told
-        if opened:
-            progress(
-                "reading",
-                open_detail(),
-                0,
-                1,
-                visible=True,
-                session_id=session["id"],
-                tracks=live_tracks(),
-            )
-            return
-        progress("frame", detail, 0, 1, clock=start_clock and not told, tracks=live_tracks())
-        told = True
-
-    if need_image or need_audio or (need_music and not music_after_page):
-        announce(_media_detail(need_image, need_audio, need_music and not music_after_page, done=False))
-    errors: list[BaseException] = []
-    gate = threading.Lock()
-
-    def arm_tail() -> None:
-        _arm_background(
-            tail_seconds(
-                _piece_left("image", starts["image"], need_image, not need_image or "image" in outcome),
-                _piece_left("voice", starts["audio"], need_audio, not need_audio or "audio" in outcome),
-                _piece_left("music", starts["music"], need_music, not need_music or "music" in outcome),
-                music_after_page,
-            )
-        )
-
-    def publish(name: str, result: dict) -> None:
-        nonlocal opened
-        with gate:
-            outcome[name] = result
-            if result.get("skip"):
-                flag = {"image": "skip_image", "audio": "skip_audio", "music": "skip_music"}[name]
-                key = {"image": "image", "audio": "audio", "music": "music"}[name]
-                panel[flag] = True
-                panel.pop(key, None)
-                if name == "image":
-                    image_engine._discard_partials(image_engine.partial_image_path(image_path))
-                elif name == "music":
-                    music_path.unlink(missing_ok=True)
-                else:
-                    audio_path.unlink(missing_ok=True)
-            elif name == "image":
-                panel["image"] = result["image"]
-                if result.get("seed") is not None:
-                    panel["seed"] = result["seed"]
-            elif name == "music":
-                panel["music"] = result["music"]
-            else:
-                panel["audio"] = result["audio"]
-                if "narration" in result:
-                    panel["narration"] = result["narration"]
-            session_store.save(session)
-            image_done = not need_image or "image" in outcome
-            audio_done = not need_audio or "audio" in outcome
-            music_done = not need_music or "music" in outcome
-            waiting = scene_waits(
-                need_image,
-                need_audio,
-                hold_image,
-                hold_audio,
-                image_done,
-                audio_done,
-                need_music,
-                hold_music,
-                music_done,
-            )
-            if waiting:
-                return
-            if not opened:
-                opened = True
-                if not (image_done and audio_done and music_done):
-                    arm_tail()
-            if image_done and audio_done and music_done:
-                return
-            progress(
-                "reading",
-                open_detail(),
-                0,
-                1,
-                visible=True,
-                session_id=session["id"],
-                tracks=live_tracks(),
-            )
-
-    def remember(name: str, work) -> None:
-        try:
-            result = work()
-        except proc.CatchupDropped:
-            if name != "music" and name not in outcome:
-                publish(name, {"skip": True})
-            return
-        except BaseException as exc:
-            if name != "music" and proc.catchup_dropped() and not proc.cancelled():
-                if name not in outcome:
-                    publish(name, {"skip": True})
-                return
-            errors.append(exc)
-            # Stop the other worker without marking the scene as a player cancel.
-            # A player cancel is the only case the loading screen should stay quiet.
-            if not proc.cancelled():
-                proc.stop_children()
-            return
-        publish(name, result)
-
-    def draw() -> dict:
-        mark("image")
-        if proc.catchup_dropped():
-            raise proc.CatchupDropped()
-        if image_engine.claim_finished_page(image_path):
-            return {"image": relative_image, "seed": panel.get("seed")}
-        _raise_if_cancelled()
-        seed = image_engine.render_panel(
-            bible,
-            panel["image_prompt"],
-            image_path,
-            reference=reference,
-        )
-        return {"image": relative_image, "seed": seed}
-
-    def speak() -> dict:
-        mark("audio")
-        if proc.catchup_dropped():
-            raise proc.CatchupDropped()
-        if speech_engine.audio_ready(audio_path):
-            return {"audio": relative_audio}
-        _raise_if_cancelled()
-        style = str(bible.get("narration_style") or "")
-        sample = None
-        sample_text = ""
-        invented = False
-        if runtime_models.active("voice").engine == "voxcpm2":
-            carried = _stored_narrator(session)
-            if carried is None:
-                heard = _heard_narrator(session)
-                if heard is None:
-                    invented = True
-                else:
-                    _remember_narrator(session, heard[0], heard[1])
-                    carried = _stored_narrator(session)
-            if carried is not None:
-                sample, sample_text = carried
-                style = ""
-        speech_engine.synthesize(
-            scene["prose"],
-            audio_path,
-            style=style,
-            sample=sample,
-            sample_text=sample_text,
-        )
-        if invented:
-            _remember_narrator(session, audio_path, scene["prose"])
-        return {"audio": relative_audio, "narration": scene["prose"]}
-
-    def score() -> dict:
-        mark("music")
-        if speech_engine.audio_ready(music_path) and music_engine.take_is_audible(music_path):
-            return {"music": relative_music}
-        if music_path.is_file():
-            music_path.unlink(missing_ok=True)
-        if music_after_page:
-            announce("Composing the music")
-        _raise_if_cancelled()
-        if music_after_page and music_engine.cue_loads_model(session, scene_index):
-            residency.set_phase("score")
-        try:
-            music_engine.prepare_cue(session, scene_index, music_path)
-        except RuntimeError as exc:
-            text = str(exc)
-            if text in {"cancelled", "The music came out silent."}:
-                raise
-            raise RuntimeError("The music could not be composed.") from exc
-        return {"music": relative_music}
-
-    image_done = not need_image
-    audio_done = not need_audio
-    music_done = not need_music
-    if not scene_waits(
-        need_image,
-        need_audio,
-        hold_image,
-        hold_audio,
-        image_done,
-        audio_done,
-        need_music,
-        hold_music,
-        music_done,
-    ) and (need_image or need_audio or need_music):
-        opened = True
-        if need_image:
-            mark("image")
-        if need_audio:
-            mark("audio")
-        if need_music and not music_after_page:
-            mark("music")
-        arm_tail()
-        progress(
-            "reading",
-            _catchup_detail(need_image, need_audio, image_done, audio_done, need_music, music_done),
-            0,
-            1,
-            visible=True,
-            session_id=session["id"],
-            tracks=live_tracks(),
-        )
-    def launch(thread_name: str, slot: str, fn) -> threading.Thread:
-        return spawn(thread_name, remember, slot, fn)
-
-    def finish(workers: list[threading.Thread]) -> None:
-        for worker in workers:
-            worker.join()
-
-    jobs = {
-        "page": ("page", "image", draw),
-        "narration": ("narration", "audio", speak),
-        "music": ("music", "music", score),
-    }
-    for phase_name, roles in phase_work(
-        page=need_image,
-        narration=need_audio,
-        music=need_music,
-        music_on_card=music_on_card,
-    ):
-        if phase_name == "score":
-            if errors:
-                break
-            residency.set_phase("score")
-            remember("music", score)
-            continue
-        workers: list[threading.Thread] = []
-        for role in roles:
-            thread_name, slot, work = jobs[role]
-            workers.append(launch(thread_name, slot, work))
-        finish(workers)
-    if "image" in outcome or "audio" in outcome or "music" in outcome:
-        session_store.save(session)
-    if errors:
-        real = [exc for exc in errors if not _player_cancelled(exc)]
-        if real:
-            raise real[0]
-        if isinstance(errors[0], PipelineCancelled):
-            raise errors[0]
-        raise PipelineCancelled("cancelled")
-    progress(
-        "frame",
-        _media_detail(
-            need_image and "image" in outcome,
-            need_audio and "audio" in outcome,
-            need_music and "music" in outcome,
-            done=True,
-        ),
-        1,
-        1,
-    )
 
 
 def _theme_card(item: dict) -> dict:
@@ -1595,11 +925,7 @@ def _fill_theme_styles(ticket: int) -> None:
                         schema_name="styles",
                     )
             except Exception as exc:
-                stopped = (
-                    proc.cancelled()
-                    or isinstance(exc, PipelineCancelled)
-                    or not _style_live(ticket)
-                )
+                stopped = proc.cancelled() or isinstance(exc, PipelineCancelled) or not _style_live(ticket)
                 if stopped:
                     log.info("style lines cancelled")
                     return
@@ -1686,8 +1012,8 @@ def prepare_themes(avoid: list[str] | None = None, ticket: int = 0) -> None:
             _themes_state["busy"] = False
         if not published:
             flush_queued_text()
-            return
-    _fill_theme_styles(ticket)
+    if published:
+        _fill_theme_styles(ticket)
 
 
 def roll_themes() -> None:
@@ -1705,7 +1031,7 @@ def roll_themes() -> None:
     threading.Thread(target=prepare_themes, args=(avoid, ticket), name="themes", daemon=True).start()
 
 
-def _warm_text_model(*, block: bool = False) -> None:
+def warm_text_model(*, block: bool = False) -> None:
     if block:
         llm.start()
         return
@@ -1736,6 +1062,41 @@ def _opening_styles(styles: dict) -> dict:
     return known
 
 
+@runtime_models.model_read()
+def _checkpoint_scene(session: dict, scene: dict, action: str | None) -> None:
+    """Commit the writing before media starts. Retrying never repeats the action."""
+    scene["action"] = action
+    _apply_scene_state(session, scene)
+    session["scenes"].append(scene)
+    # Record this turn's models once. A subsequent summary or skip should not
+    # relabel the story with whatever is selected in the menu at that point.
+    models = {}
+    for role in ("text", *runtime_models.HOLDS):
+        try:
+            choice = runtime_models.active(role)
+        except KeyError:
+            continue
+        if choice.engine != "none" and choice.title:
+            models[role] = choice.title
+    session["models"] = models
+    session_store.save(session)
+
+
+def _finish(session: dict, progress, started: float | None = None) -> dict:
+    index = len(session["scenes"]) - 1
+    scene = session["scenes"][index]
+    scene_media.render(session, index, progress, media_seconds=_media_seconds, arm_background=_arm_background)
+    session_store.prune_finished_media(session)
+    # A repair only times missing media, not a whole turn.
+    if started is not None:
+        timings.remember(time.monotonic() - started, scene_key())
+    if not scene.get("ended"):
+        _story_gap.start(session["id"], fold=_needs_fold(session))
+    count = len(scene["panels"])
+    progress("ready", "The scene is ready", count, count)
+    return session
+
+
 def begin_story(theme: str, progress, styles: dict | str | None = None) -> dict:
     theme = theme.strip()
     if not theme:
@@ -1744,15 +1105,11 @@ def begin_story(theme: str, progress, styles: dict | str | None = None) -> dict:
         raise RuntimeError("Keep the theme under 400 characters.")
     if isinstance(styles, str):
         styles = {"art_style": styles}
-    _begin_scene(None, fresh=True)
-    _abandon_theme_styles()
-    session = None
-    saved = False
-    try:
+    session = session_store.new_session(theme)
+    with _turn(session["id"]):
+        _abandon_theme_styles()
         _require_assets()
         started = time.monotonic()
-        session = session_store.new_session(theme)
-        _enter_turn(session["id"], fresh=False)
         given = director.player_styles(styles)
         missing = director.missing_styles(given)
         look = given.get("art_style") or ""
@@ -1772,13 +1129,14 @@ def begin_story(theme: str, progress, styles: dict | str | None = None) -> dict:
                     schema=director.styles_schema(missing),
                     schema_name="styles",
                 )
-                _raise_if_cancelled()
+                check_cancelled()
                 given = director.apply_styles(given, filled)
                 look = given.get("art_style") or look
                 progress("world", "Writing the world", 0, 0, visual_style=look, styles=_opening_styles(given))
+            knobs = config.story_knobs()
             opening, temperature = _prepared_scene(
                 director.opening_messages(theme, given),
-                temperature=config.story_knobs()["opening_temperature"],
+                temperature=knobs["opening_temperature"],
                 theme=theme,
                 writing=str(given.get("writing_style") or ""),
             )
@@ -1788,7 +1146,7 @@ def begin_story(theme: str, progress, styles: dict | str | None = None) -> dict:
                 temperature=temperature,
                 schema=director.OPENING_SCHEMA,
                 schema_name="opening",
-                presence_penalty=config.story_knobs()["presence_penalty"],
+                presence_penalty=knobs["presence_penalty"],
             )
             director.install_styles(bible, given)
             _remember_writing(writing)
@@ -1800,26 +1158,14 @@ def begin_story(theme: str, progress, styles: dict | str | None = None) -> dict:
                 styles=_opening_styles(given),
                 lore=str(bible.get("lore") or "").strip(),
             )
-        _raise_if_cancelled()
-        scene["action"] = None
+        check_cancelled()
         session["bible"] = bible
-        _apply_scene_state(session, scene)
-        session["scenes"].append(scene)
-        session_store.save(session)
-        saved = True
-        _render(session, 0, progress)
-        session_store.prune_finished_media(session)
-        timings.remember(time.monotonic() - started, scene_key())
-        residency.set_phase("idle")
-        _settle_story(session["id"])
-        progress("ready", "The scene is ready", len(scene["panels"]), len(scene["panels"]))
-        return session
-    except Exception as exc:
-        if saved and session is not None:
+        _checkpoint_scene(session, scene, None)
+        try:
+            return _finish(session, progress, started)
+        except Exception as exc:
             exc.session_id = session["id"]
-        raise
-    finally:
-        _end_scene()
+            raise
 
 
 def take_action(session_id: str, action: str, progress, *, wait: bool = False) -> dict:
@@ -1828,8 +1174,7 @@ def take_action(session_id: str, action: str, progress, *, wait: bool = False) -
         raise RuntimeError("Write an action, or pick one.")
     if len(action) > 2000:
         raise RuntimeError("Keep the action under 2000 characters.")
-    _begin_scene(session_id, fresh=True, wait=wait)
-    try:
+    with _turn(session_id, wait=wait):
         _require_assets()
         session = session_store.load(session_id)
         if not session.get("scenes"):
@@ -1841,21 +1186,21 @@ def take_action(session_id: str, action: str, progress, *, wait: bool = False) -
             raise RuntimeError("The current scene is still unfinished.")
         include_compact = _story_gap.folding(session_id) or _needs_fold(session)
         progress("scene", "Compacting" if include_compact else "Writing the next scene", 0, 0)
-        scene_started = None
         with _llm_lock:
             llm.start()
-            _raise_if_cancelled()
+            check_cancelled()
             session = session_store.load(session_id)
             if _needs_fold(session):
                 _fold_ready_batches(session, required=True)
-            _raise_if_cancelled()
+            check_cancelled()
             scene_started = time.monotonic()
             progress("scene", "Writing the next scene", 0, 0)
             previous = str(session["scenes"][-1].get("prose") or "")
             bible = session.get("bible") or {}
+            knobs = config.story_knobs()
             follow, temperature = _prepared_scene(
                 director.next_messages(session, action),
-                temperature=config.story_knobs()["scene_temperature"],
+                temperature=knobs["scene_temperature"],
                 theme=str(session.get("theme") or ""),
                 writing=str(bible.get("writing_style") or bible.get("tone") or ""),
             )
@@ -1866,29 +1211,17 @@ def take_action(session_id: str, action: str, progress, *, wait: bool = False) -
                     allow_end=True,
                     previous=previous,
                     allow_repeat=allow_repeat,
+                    overlap=knobs["prose_overlap"],
                 ),
                 temperature=temperature,
                 schema=director.SCENE_SCHEMA,
                 schema_name="scene",
-                presence_penalty=config.story_knobs()["presence_penalty"],
+                presence_penalty=knobs["presence_penalty"],
             )
             _remember_writing(scene_started)
-        _raise_if_cancelled()
-        scene["action"] = action
-        _apply_scene_state(session, scene)
-        session["scenes"].append(scene)
-        session_store.save(session)
-        _render(session, len(session["scenes"]) - 1, progress)
-        session_store.prune_finished_media(session)
-        if scene_started is not None:
-            timings.remember(time.monotonic() - scene_started, scene_key())
-        if not scene.get("ended"):
-            residency.set_phase("idle")
-            _settle_story(session["id"])
-        progress("ready", "The scene is ready", len(scene["panels"]), len(scene["panels"]))
-        return session
-    finally:
-        _end_scene()
+        check_cancelled()
+        _checkpoint_scene(session, scene, action)
+        return _finish(session, progress, scene_started)
 
 
 def skip_piece(session_id: str, role: str) -> dict:
@@ -1897,63 +1230,37 @@ def skip_piece(session_id: str, role: str) -> dict:
     The story cannot be skipped. Art, narration, and music can. A silent or
     failed loop is removed so the previous one keeps playing.
     """
-    flags = {"image": "skip_image", "voice": "skip_audio", "music": "skip_music"}
-    keys = {"image": "image", "voice": "audio", "music": "music"}
-    if role not in flags:
+    piece = next((item for item in scene_media.PIECES.values() if item.role == role), None)
+    if piece is None:
         raise RuntimeError("That piece cannot be skipped.")
-    session = session_store.load(session_id)
-    scenes = session.get("scenes") or []
-    if not scenes:
-        raise RuntimeError("This story has no scene to finish.")
-    panel = scenes[-1]["panels"][0]
-    panel[flags[role]] = True
-    panel.pop(keys[role], None)
-    if role == "music":
-        music = session_store.scene_dir(session_id, len(scenes) - 1) / "music.wav"
-        music.unlink(missing_ok=True)
-    session_store.save(session)
-    return session
-
-
-def _music_still_due(session: dict, index: int) -> bool:
-    """True when this scene still owes a loop the player did not skip.
-
-    The page and the narration can already be saved. A missing loop is
-    still this scene, so a retry composes it instead of writing another.
-    """
-    panel = ((session.get("scenes") or [{}])[index].get("panels") or [{}])[0]
-    if panel.get("skip_music") or panel.get("music"):
-        return False
-    try:
-        choice = runtime_models.active("music")
-    except KeyError:
-        return False
-    if choice.engine == "none":
-        return False
-    if choice.engine == "acestep" and not music_engine.music_program_ready(choice.id):
-        return False
-    return True
+    with model_gate:
+        if blocks_delete(session_id):
+            raise TurnBusy("This story is still being made.")
+        session = session_store.load(session_id)
+        scenes = session.get("scenes") or []
+        if not scenes:
+            raise RuntimeError("This story has no scene to finish.")
+        panel = scenes[-1]["panels"][0]
+        panel[f"skip_{piece.field}"] = True
+        panel.pop(piece.field, None)
+        session_store.save(session)
+        if role == "music":
+            music = session_store.scene_dir(session_id, len(scenes) - 1) / piece.filename
+            music.unlink(missing_ok=True)
+        return session
 
 
 def finish_scene(session_id: str, progress) -> dict:
-    _begin_scene(session_id, fresh=True)
-    try:
+    with _turn(session_id):
         _require_assets()
-        session = session_store.load(session_id)
+        # A summary already in flight must commit before we load for repair.
+        with _llm_lock:
+            session = session_store.load(session_id)
         if not session.get("scenes"):
             raise RuntimeError("This story has no scene to finish.")
         index = len(session["scenes"]) - 1
-        if session_store.scene_playable(session_id, session["scenes"][index], index) and not _music_still_due(session, index):
+        if session_store.scene_playable(
+            session_id, session["scenes"][index], index
+        ) and not scene_media.music_still_due(session, index):
             return session
-        _raise_if_cancelled()
-        started = time.monotonic()
-        _render(session, index, progress)
-        session_store.prune_finished_media(session)
-        timings.remember(time.monotonic() - started, scene_key())
-        if not session["scenes"][index].get("ended"):
-            residency.set_phase("idle")
-            _settle_story(session_id)
-        progress("ready", "The scene is ready", len(session["scenes"][index]["panels"]), len(session["scenes"][index]["panels"]))
-        return session
-    finally:
-        _end_scene()
+        return _finish(session, progress)

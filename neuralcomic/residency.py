@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field
 
 from neuralcomic import config, timings
+from neuralcomic.json_store import write_json
 
 log = logging.getLogger("neuralcomic.residency")
 
@@ -140,10 +141,15 @@ def judge(
     fits() checks. A short card is reported before a short commit.
     """
     card = max(0, int(total_vram), int(free_vram))
-    held = working_set(weight, device, peak, role=role, model_id=model_id)
     ask_commit, ask_vram = placement_ask(
-        weight, device, card, peak, role=role, model_id=model_id,
+        weight,
+        device,
+        card,
+        peak,
+        role=role,
+        model_id=model_id,
     )
+    held = ask_commit
     ok = fits(free_commit, free_vram, ask_commit, ask_vram, card, strict=False)
     if device == "gpu" and card > 0:
         gpu, ram = held, 0
@@ -275,6 +281,7 @@ class Seat:
     ask_vram: int = 0
     held_commit: int = 0
     held_vram: int = 0
+    enabled: bool = True
 
 
 @dataclass
@@ -308,15 +315,25 @@ class Mind:
         low = room_low(room.free_commit, room.free_vram, room.total_vram)
         self.low_run = self.low_run + 1 if low else 0
         for seat in self.seats.values():
-            if low:
+            if low or not seat.enabled:
                 seat.fit_run = 0
                 seat.strict_run = 0
                 continue
             easy = fits(
-                room.free_commit, room.free_vram, seat.ask_commit, seat.ask_vram, room.total_vram, strict=False,
+                room.free_commit,
+                room.free_vram,
+                seat.ask_commit,
+                seat.ask_vram,
+                room.total_vram,
+                strict=False,
             )
             hard = fits(
-                room.free_commit, room.free_vram, seat.ask_commit, seat.ask_vram, room.total_vram, strict=True,
+                room.free_commit,
+                room.free_vram,
+                seat.ask_commit,
+                seat.ask_vram,
+                room.total_vram,
+                strict=True,
             )
             seat.fit_run = seat.fit_run + 1 if easy else 0
             seat.strict_run = seat.strict_run + 1 if hard else 0
@@ -331,12 +348,7 @@ class Mind:
         image = self.seats.get("image")
         if text is not None and _wants_start(text, now):
             return ("start", "text")
-        if (
-            text is not None
-            and text.up
-            and image is not None
-            and _wants_start(image, now)
-        ):
+        if text is not None and text.up and image is not None and _wants_start(image, now):
             return ("start", "image")
         return None
 
@@ -418,12 +430,17 @@ def plan_phases(
 
     text = present("text")
     image = present("image")
-    voice = present("voice")
     music = seats.get("music")
     music_cpu = bool(music and music[3])
     music_later = bool(music and not music[3])
     image_in_write = bool(text and image and fit(["text", "image"]))
-    draw_present = [role for role in ("image", "voice", "music" if music_cpu else "") if role and present(role)]
+    together = [role for role in ("image", "voice", "music" if music_cpu else "") if role and present(role)]
+    voice_after_page = bool(present("image") and present("voice") and not fit(together))
+    draw_present = [
+        role
+        for role in ("image", "voice", "music" if music_cpu else "")
+        if role and present(role) and not (role == "voice" and voice_after_page)
+    ]
     text_in_draw = bool(text and fit(["text", *draw_present]))
     kept: list[str] = []
     score_over = False
@@ -448,17 +465,19 @@ def plan_phases(
             (["text"] if text_in_draw else []) + draw_present,
             bool(draw_present) and not fit(draw_present),
         ),
+        moment("speak", ["voice"], not fit(["voice"])) if voice_after_page else None,
         moment("score", ["music", *kept], score_over) if music_later else None,
     ]
     return {
         "keep_text": text_in_draw,
         "keep_image": image_in_write,
+        "voice_after_page": voice_after_page,
         "moments": [item for item in moments if item],
     }
 
 
 def _wants_start(seat: Seat, now: float) -> bool:
-    if seat.up or seat.working or seat.booting:
+    if not seat.enabled or seat.up or seat.working or seat.booting:
         return False
     wait = COOLDOWN.get(seat.role, 30.0)
     if seat.shed_at is not None and now - seat.shed_at < wait:
@@ -517,8 +536,6 @@ def peak_of(role: str, model_id: str, device: str) -> tuple[int, int] | None:
 
 def remember_peak(role: str, model_id: str, device: str, commit: int, vram: int) -> None:
     """Keep the larger high-water mark for this model and placement."""
-    import json
-
     commit = max(0, int(commit))
     vram = max(0, int(vram))
     if commit <= 0 and vram <= 0:
@@ -533,8 +550,7 @@ def remember_peak(role: str, model_id: str, device: str, commit: int, vram: int)
         data[key] = updated
         path = _peak_path()
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data), encoding="utf-8")
+            write_json(path, data)
         except OSError:
             log.warning("could not save the memory marks")
 
@@ -551,6 +567,7 @@ _guard = threading.RLock()
 _mind = Mind()
 _phase = "idle"
 _settle_until = 0.0
+_last_shed = 0.0
 _working: set[str] = set()
 _booting: set[str] = set()
 _preload: set[str] = set()
@@ -605,6 +622,7 @@ class using:
             _vram_min[self.role] = room.free_vram
 
     def __exit__(self, *_) -> None:
+        global _last_shed
         base = None
         low = None
         shared = False
@@ -614,6 +632,8 @@ class using:
             _vram_shared.discard(self.role)
             base = _vram_base.pop(self.role, None)
             low = _vram_min.pop(self.role, None)
+            if self.role in {"image", "voice", "music"}:
+                _last_shed = time.monotonic()
         if shared or base is None or low is None or base <= low:
             return
         choice = _choice(self.role)
@@ -641,53 +661,53 @@ def _choice(role: str) -> tuple[str, str, int, str] | None:
     from neuralcomic import runtime_models
 
     try:
-        option = runtime_models.active(role)
-        device = runtime_models.active_device(role)
+        with runtime_models.model_read():
+            option = runtime_models.active(role)
+            device = runtime_models.active_device(role)
     except KeyError:
         return None
     return option.id, device, int(getattr(option, "weight", 0) or 0), getattr(option, "engine", "")
 
 
-def _live_seat(role: str, room: Room) -> Seat:
-    remembered = _mind.seat(role)
+def _live_seat(role: str, room: Room, *, record: bool = False) -> Seat:
+    """Sample a resident without altering the monitor's streaks or cooldown."""
     choice = _choice(role)
-    model_id = choice[0] if choice else ""
-    device = choice[1] if choice else "cpu"
-    weight = choice[2] if choice else 0
-    recorded = peak_of(role, model_id, device) if model_id else None
+    model_id, device, weight, engine = choice or ("", "cpu", 0, "none")
+    enabled = bool(model_id) and engine != "none"
+    pid = _pid(role) if enabled else 0
+    commit = _process_commit(pid) if pid else 0
+    if record and commit:
+        remember_peak(role, model_id, device, commit, 0)
+    recorded = peak_of(role, model_id, device) if enabled else None
     ask_commit, ask_vram = ask_for(
-        weight, device, room.total_vram, recorded, role=role, model_id=model_id,
+        weight,
+        device,
+        room.total_vram,
+        recorded,
+        role=role,
+        model_id=model_id,
     )
-    with _guard:
-        working = role in _working
-        booting = role in _booting
-        preload = role in _preload
-        pinned = _pinned(role, _phase) or working
     seat = Seat(
         role=role,
         up=_is_up(role),
-        working=working,
-        pinned=pinned,
-        preload=preload,
-        booting=booting,
-        load_seconds=load_seconds(role, model_id, device) if model_id else DEFAULT_LOAD.get(role, 30.0),
-        shed_at=remembered.shed_at,
-        fit_run=remembered.fit_run,
-        strict_run=remembered.strict_run,
+        enabled=enabled,
+        load_seconds=load_seconds(role, model_id, device) if enabled else DEFAULT_LOAD.get(role, 30.0),
         ask_commit=ask_commit,
         ask_vram=ask_vram,
-        held_commit=max(ask_commit, _process_commit(_pid(role))),
+        held_commit=commit,
         held_vram=ask_vram,
     )
-    remembered.ask_commit = ask_commit
-    remembered.ask_vram = ask_vram
-    remembered.load_seconds = seat.load_seconds
-    remembered.up = seat.up
-    remembered.working = working
-    remembered.pinned = pinned
-    remembered.preload = preload
-    remembered.booting = booting
+    with _guard:
+        _activity(seat)
     return seat
+
+
+def _activity(seat: Seat) -> None:
+    """Refresh the flags that can change while sampling. Caller holds _guard."""
+    seat.working = seat.role in _working
+    seat.booting = seat.role in _booting
+    seat.preload = seat.role in _preload
+    seat.pinned = _pinned(seat.role, _phase) or seat.working
 
 
 def _is_up(role: str) -> bool:
@@ -725,52 +745,55 @@ def acquire(role: str, *, already_up: bool) -> None:
     A model that is already up is already the memory. A model that is about
     to start needs its high-water mark, with the floor left over.
     """
-    if role == "image" and _choice(role) and _choice(role)[3] == "none":
+    from neuralcomic import runtime_models
+
+    if already_up:
         return
-    if role == "text" and _choice(role) and _choice(role)[3] == "none":
-        return
-    for _ in range(4):
+    stopped: set[str] = set()
+    while True:
+        from neuralcomic.engines import proc
+
+        if proc.cancelled() or proc.phase_aborted():
+            raise RuntimeError("cancelled")
         room = read_room()
         if room is None:
             return
-        choice = _choice(role)
-        if choice is None or choice[3] == "none":
-            return
-        recorded = peak_of(role, choice[0], choice[1])
-        ask_commit, ask_vram = start_ask(
-            role, choice[2], choice[1], room.total_vram, recorded, choice[0],
-        )
-        seats = [_live_seat(item, room) for item in RESIDENTS]
-        victims, ok = gate_plan(seats, role, ask_commit, ask_vram, room, already_up=already_up)
-        if ok:
-            return
+        with runtime_models.model_read():
+            choice = _choice(role)
+            if choice is None or choice[3] == "none":
+                return
+            model_id, device, weight, _engine = choice
+            ask_commit, ask_vram = start_ask(
+                role,
+                weight,
+                device,
+                room.total_vram,
+                peak_of(role, model_id, device),
+                model_id,
+            )
+            if fits(room.free_commit, room.free_vram, ask_commit, ask_vram, room.total_vram, strict=False):
+                return
+            waiting = [_live_seat(item, room) for item in RESIDENTS if item != role and item not in stopped]
+        # gate_plan's final fit is a projection *after* stops. Only an
+        # actual reading can admit a load. Stop one victim and read again.
+        victims, _ = gate_plan(waiting, role, ask_commit, ask_vram, room, already_up=False)
         if not victims:
+            if _room_pending(role):
+                time.sleep(0.25)
+                continue
             log.info(
                 "%s does not fit: asking %s commit and %s card, %s commit and %s card free",
-                role, ask_commit, ask_vram, room.free_commit, room.free_vram,
+                role,
+                ask_commit,
+                ask_vram,
+                room.free_commit,
+                room.free_vram,
             )
             raise RoomError(_refuse_text(role))
-        log.info("stopping %s to make room for %s", victims[0], role)
-        _stop(victims[0])
-        with _guard:
-            _mind.seat(victims[0]).shed_at = time.monotonic()
-            _mind.seat(victims[0]).fit_run = 0
-            _mind.seat(victims[0]).strict_run = 0
-            _preload.discard(victims[0])
-    room = read_room()
-    if room is None:
-        return
-    choice = _choice(role)
-    if choice is None:
-        return
-    recorded = peak_of(role, choice[0], choice[1])
-    ask_commit, ask_vram = start_ask(
-        role, choice[2], choice[1], room.total_vram, recorded, choice[0],
-    )
-    seats = [_live_seat(item, room) for item in RESIDENTS]
-    _victims, ok = gate_plan(seats, role, ask_commit, ask_vram, room, already_up=already_up)
-    if not ok:
-        raise RoomError(_refuse_text(role))
+        victim = victims[0]
+        log.info("stopping %s to make room for %s", victim, role)
+        stopped.add(victim)
+        _shed(victim)
 
 
 def _refuse_text(role: str) -> str:
@@ -793,23 +816,50 @@ def _stop(role: str) -> None:
         _stop_image()
 
 
+def _room_pending(role: str) -> bool:
+    """True while another model is still using the card, or has just left it."""
+    from neuralcomic.engines import proc
+
+    if proc.cancelled() or proc.phase_aborted():
+        return False
+    with _guard:
+        if (_working | _booting) - {role}:
+            return True
+        # Voice and music start beside the page, often in the moment after the
+        # story model or the page has left and before that memory is visible again.
+        return role in {"voice", "music"} and time.monotonic() - _last_shed < SETTLE
+
+
+def _shed(role: str) -> None:
+    """Recheck ownership before stopping; never hold the monitor lock over an engine call."""
+    global _last_shed
+    with _guard:
+        if role in _working or _pinned(role, _phase):
+            return
+        _last_shed = time.monotonic()
+    _stop(role)
+    with _guard:
+        seat = _mind.seat(role)
+        seat.shed_at = time.monotonic()
+        _last_shed = seat.shed_at
+        seat.fit_run = seat.strict_run = 0
+        _preload.discard(role)
+
+
 def _stop_image() -> None:
     from neuralcomic.engines import proc
     from neuralcomic.engines.image import resident
 
     with _guard:
         booting = "image" in _booting
-        pid = 0
-    if booting:
-        with _guard:
+        if booting:
             _drop.add("image")
+    if booting:
         pid = resident.live_pid() or 0
         if pid:
             proc.kill_tree(pid)
         return
-    from neuralcomic.engines.image import resident as image_resident
-
-    image_resident.stop()
+    resident.stop()
 
 
 def note_commit(role: str, pid: int) -> None:
@@ -820,20 +870,9 @@ def note_commit(role: str, pid: int) -> None:
     remember_peak(role, choice[0], choice[1], _process_commit(pid), 0)
 
 
-def _sample_commits() -> None:
-    for role in RESIDENTS:
-        pid = _pid(role)
-        if pid:
-            note_commit(role, pid)
-
-
-def _sample_vram() -> None:
-    room = read_room()
-    if room is None:
-        return
+def _sample_vram(room: Room) -> None:
     with _guard:
-        roles = list(_vram_base)
-        for role in roles:
+        for role in _vram_base:
             _vram_min[role] = min(_vram_min.get(role, room.free_vram), room.free_vram)
 
 
@@ -844,17 +883,12 @@ def _apply(action: tuple[str, str] | None) -> None:
     kind, role = action
     if kind == "stop":
         log.info("memory is tight, stopping %s", role)
-        _stop(role)
-        with _guard:
-            seat = _mind.seat(role)
-            seat.shed_at = time.monotonic()
-            seat.fit_run = 0
-            seat.strict_run = 0
-            _preload.discard(role)
+        _shed(role)
         return
-    if _moving:
-        return
-    _moving = True
+    with _guard:
+        if _moving or _phase != "idle" or role in _working or role in _booting:
+            return
+        _moving = True
 
     def run() -> None:
         global _moving
@@ -865,10 +899,14 @@ def _apply(action: tuple[str, str] | None) -> None:
                 _start_image()
         finally:
             with _guard:
-                pass
-            _moving = False
+                _moving = False
 
-    threading.Thread(target=run, name=f"residency-{role}", daemon=True).start()
+    try:
+        threading.Thread(target=run, name=f"residency-{role}", daemon=True).start()
+    except RuntimeError:
+        with _guard:
+            _moving = False
+        raise
 
 
 def _start_text() -> None:
@@ -892,8 +930,9 @@ def _start_image() -> None:
     from neuralcomic.engines.image import resident
 
     try:
-        choice = runtime_models.active("image")
-        device = runtime_models.active_device("image")
+        with runtime_models.model_read():
+            choice = runtime_models.active("image")
+            device = runtime_models.active_device("image")
     except KeyError:
         return
     if choice.engine == "none":
@@ -915,18 +954,24 @@ def _start_image() -> None:
 
 
 def _tick_once() -> None:
+    from neuralcomic import runtime_models
+
     room = read_room()
     if room is None:
         return
-    _sample_commits()
-    _sample_vram()
-    _remember_watch()
-    for role in RESIDENTS:
-        _live_seat(role, room)
+    _sample_vram(room)
+    with runtime_models.model_read():
+        seats = [_live_seat(role, room, record=True) for role in RESIDENTS]
+    _remember_watch(room, seats)
     with _guard:
-        current = _phase
-        settle_until = _settle_until
-        action = _mind.tick(room, current, time.monotonic(), settle_until=settle_until)
+        for seat in seats:
+            _activity(seat)
+            previous = _mind.seat(seat.role)
+            seat.shed_at = previous.shed_at
+            seat.fit_run = previous.fit_run
+            seat.strict_run = previous.strict_run
+            _mind.seats[seat.role] = seat
+        action = _mind.tick(room, _phase, time.monotonic(), settle_until=_settle_until)
     _apply(action)
 
 
@@ -981,11 +1026,9 @@ def watch_sample() -> dict | None:
         return dict(_watch or measured)
 
 
-def _remember_watch() -> None:
+def _remember_watch(room: Room, seats: list[Seat]) -> None:
     global _watch, _watch_at
-    measured = _measure_watch()
-    if measured is None:
-        return
+    measured = _watch_values(room, seats)
     with _guard:
         _watch_at += 1
         measured["at"] = _watch_at
@@ -993,23 +1036,21 @@ def _remember_watch() -> None:
 
 
 def _measure_watch() -> dict | None:
+    """Only needed before the monitor publishes its first reading."""
+    from neuralcomic import runtime_models
+
     room = read_room()
     if room is None:
         return None
-    our_commit = 0
-    our_vram = 0
-    for role in RESIDENTS:
-        if not _is_up(role):
-            continue
-        choice = _choice(role)
-        if choice is None:
-            continue
-        our_commit += _process_commit(_pid(role))
-        recorded = peak_of(role, choice[0], choice[1])
-        _commit, vram = ask_for(
-            choice[2], choice[1], room.total_vram, recorded, role=role, model_id=choice[0],
-        )
-        our_vram += vram
+    with runtime_models.model_read():
+        seats = [_live_seat(role, room) for role in RESIDENTS if _is_up(role)]
+    return _watch_values(room, seats)
+
+
+def _watch_values(room: Room, seats: list[Seat]) -> dict:
+    live = [seat for seat in seats if seat.up and seat.enabled]
+    our_commit = sum(seat.held_commit for seat in live)
+    our_vram = sum(seat.held_vram for seat in live)
     used_commit = max(0, room.total_commit - room.free_commit)
     used_vram = max(0, room.total_vram - room.free_vram)
     return {

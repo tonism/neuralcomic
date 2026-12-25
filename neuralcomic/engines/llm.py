@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import subprocess
 import threading
 import time
@@ -104,54 +103,6 @@ def _help_text(exe: Path) -> str:
     return (completed.stdout or "") + (completed.stderr or "")
 
 
-def _pids_on_port(port: int) -> list[int]:
-    if os.name != "nt":
-        return []
-    try:
-        completed = subprocess.run(
-            ["netstat", "-ano"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            **hidden_kwargs(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    token = f":{port}"
-    found = []
-    for line in (completed.stdout or "").splitlines():
-        if "LISTENING" not in line or token not in line:
-            continue
-        parts = line.split()
-        try:
-            found.append(int(parts[-1]))
-        except (ValueError, IndexError):
-            continue
-    return found
-
-
-def _image_name(pid: int) -> str:
-    if os.name != "nt" or pid <= 0:
-        return ""
-    try:
-        completed = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            **hidden_kwargs(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    for line in (completed.stdout or "").splitlines():
-        name = executable_name(line)
-        if name:
-            return name
-    return ""
-
-
 class LlmEngine:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -172,7 +123,7 @@ class LlmEngine:
 
     def healthy(self) -> bool:
         try:
-            response = httpx.get(self._base() + "/health", timeout=2)
+            response = httpx.get(self._base() + "/health", timeout=2, trust_env=False)
             return response.status_code == 200
         except httpx.HTTPError:
             return False
@@ -180,16 +131,15 @@ class LlmEngine:
     def start(self) -> None:
         if proc.closing() or proc.cancelled():
             raise RuntimeError("cancelled")
-        choice = runtime_models.active("text")
-        device = runtime_models.active_device("text")
-        loaded = (choice.id, device)
-        # Room is made before the lock, so a page load can stop this model
-        # without the two starters waiting on each other.
+        # Let another start finish before deciding to stop its child. Make
+        # room outside the lock so a page load can stop this model too.
         from neuralcomic import residency
 
-        already = self.healthy() and (self._loaded is None or self._loaded == loaded)
-        if not already and self._proc is not None and self._proc.poll() is None:
-            self.stop()
+        with self._lock:
+            loaded = (runtime_models.active("text").id, runtime_models.active_device("text"))
+            already = self.running_choice() == loaded
+            if not already and self._kill_locked():
+                _wait_for_card()
         residency.acquire("text", already_up=already)
         with self._lock:
             if proc.closing() or proc.cancelled():
@@ -197,20 +147,13 @@ class LlmEngine:
             choice = runtime_models.active("text")
             device = runtime_models.active_device("text")
             loaded = (choice.id, device)
-            if self.healthy() and (self._loaded is None or self._loaded == loaded):
-                self._loaded = loaded
+            if self.running_choice() == loaded:
                 return
-            if self.healthy():
-                self._kill_locked()
+            self._kill_locked()
             exe = config.llama_exe()
             model = choice.paths[0]
             if exe is None or not model.is_file():
                 raise RuntimeError(f"{choice.name} is not on this PC")
-            self._kill_locked()
-            if self._foreign_listener():
-                raise RuntimeError(
-                    f"port {config.LLM_PORT} is in use by another program. Close it and try again."
-                )
             help_text = _help_text(exe)
             table = next((item.path for item in choice.files if not item.resident), None)
             base = self._base_args(
@@ -237,12 +180,14 @@ class LlmEngine:
                         self._launch(exe, base + first)
                         self._wait_until_healthy()
                     except RuntimeError:
+                        if self._proc is None or proc.closing() or proc.cancelled():
+                            raise
                         log.warning("text model did not stay up on the first layout, retrying with partial offload")
                         self._kill_locked()
                         self._launch(exe, base + ["-ngl", "12"])
                         self._wait_until_healthy()
-            except RuntimeError:
-                self._loaded = None
+            except Exception:
+                self._kill_locked()
                 raise
             self._loaded = loaded
             timings.remember_load("text", choice.id, device, time.monotonic() - started)
@@ -257,19 +202,15 @@ class LlmEngine:
         """
         with self._lock:
             self._kill_locked()
-            self._loaded = None
 
     def stop(self) -> None:
         with self._lock:
-            self._kill_locked()
-            self._loaded = None
-            _wait_for_card()
+            if self._kill_locked():
+                _wait_for_card()
 
     def interrupt(self) -> None:
         """Stop the text model without waiting for start() to release its lock."""
-        current = self._proc
-        if current is not None and current.poll() is None:
-            proc.kill_tree(current.pid)
+        proc.stop_process(self._proc)
 
     def _base_args(
         self,
@@ -316,40 +257,12 @@ class LlmEngine:
         return args
 
     def _launch(self, exe: Path, args: list[str]) -> None:
-        if proc.closing() or proc.cancelled():
-            raise RuntimeError("cancelled")
-        log_dir = config.VENDOR / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / "llama.log"
-        if log_path.is_file() and log_path.stat().st_size > 2_000_000:
-            backup = log_dir / "llama.log.1"
-            backup.unlink(missing_ok=True)
-            log_path.replace(backup)
-        log_handle = open(log_path, "a", encoding="utf-8")
-        log.info("starting llama-server")
-        try:
-            flags = 0
-            if os.name == "nt":
-                flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-            self._proc = subprocess.Popen(
-                args,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                cwd=str(exe.parent),
-                creationflags=flags,
-                **({"startupinfo": hidden_kwargs()["startupinfo"]} if os.name == "nt" else {}),
-            )
-            proc.register(self._proc)
-            if proc.closing() or proc.cancelled():
-                self._kill_locked()
-                raise RuntimeError("cancelled")
-        finally:
-            log_handle.close()
+        proc.require_free_port(config.LLM_HOST, config.LLM_PORT)
+        self._proc = proc.launch_server(exe, args, config.VENDOR / "logs" / "llama.log")
 
     def _wait_until_healthy(self) -> None:
-        deadline = time.time() + 180
-        while time.time() < deadline:
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
             if proc.closing() or proc.cancelled():
                 raise RuntimeError("cancelled")
             if self._proc is not None and self._proc.poll() is not None:
@@ -359,30 +272,11 @@ class LlmEngine:
             time.sleep(0.4)
         raise RuntimeError("text model did not become ready. See vendor/logs/llama.log")
 
-    def _foreign_listener(self) -> bool:
-        for pid in _pids_on_port(config.LLM_PORT):
-            name = _image_name(pid)
-            if name and not listener_is_llama(name):
-                return True
-        return False
-
-    def _kill_locked(self) -> None:
-        pids = []
-        if self._proc is not None and self._proc.poll() is None:
-            pids.append(self._proc.pid)
+    def _kill_locked(self) -> bool:
+        current = self._proc
         self._proc = None
-        for pid in _pids_on_port(config.LLM_PORT):
-            if listener_is_llama(_image_name(pid)):
-                pids.append(pid)
-        seen = set()
-        for pid in pids:
-            if pid in seen or pid <= 0:
-                continue
-            seen.add(pid)
-            proc.kill_tree(pid)
-            proc.forget(pid)
-        if seen:
-            time.sleep(0.4)
+        self._loaded = None
+        return proc.stop_process(current)
 
     def chat(
         self,
@@ -406,7 +300,12 @@ class LlmEngine:
         if response_format is not None:
             payload["response_format"] = response_format
         try:
-            response = httpx.post(self._base() + "/v1/chat/completions", json=payload, timeout=300)
+            response = httpx.post(
+                self._base() + "/v1/chat/completions",
+                json=payload,
+                timeout=300,
+                trust_env=False,
+            )
             response.raise_for_status()
         except httpx.HTTPError as exc:
             detail = ""

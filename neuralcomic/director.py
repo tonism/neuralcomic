@@ -21,10 +21,7 @@ MAX_PANELS = 10
 # It stays ahead of the JSON shape, out of the end of the turn, which is
 # where the smallest model reads the three choices. A shorter line, when a
 # model has one, is swapped into this same place.
-LORE_SPEND = (
-    "In the prose, one fact from the lore that is still true "
-    "changes what this scene costs or reveals."
-)
+LORE_SPEND = "In the prose, one fact from the lore that is still true changes what this scene costs or reveals."
 
 _STRING = {"type": "string"}
 _PHRASES = {"type": "array", "items": {"type": "string"}}
@@ -120,6 +117,7 @@ def response_format(schema: dict[str, Any], name: str) -> dict[str, Any]:
         "json_schema": {"name": name, "strict": True, "schema": schema},
     }
 
+
 SYSTEM = """You are the director of a comic that is played one scene at a time.
 The player gives a theme, then either picks one of three actions or writes their own.
 You decide what happens. Do not track numbers, scores, or health.
@@ -192,13 +190,16 @@ Each line belongs to its own craft. Commit to the theme. If it names a style, a 
 Every field is filled.
 """
 
-OPENING_SYSTEM = SYSTEM + """
+OPENING_SYSTEM = (
+    SYSTEM
+    + """
 This is the opening turn. Also include these fields:
 {"protagonist":"one sentence, concrete clothes and face, no name required","lore":"two to four sentences naming the anchor points of this world, in your own words, not a quote of the theme"}
 Decide why this moment is happening. The protagonist may be arriving, already in the middle of something, or waiting.
 Write the lore in that same writing style: two to four sentences of anchor points, not a quote of the theme. The opening prose uses those anchor points. Do not put the art style in page.
 Set fresh_page to true. Set music to break. cue can be one short line of how the opening sits inside the music already chosen. Leave music_theme empty. The tempo is already chosen. Do not ask questions. Do not end the story.
 """
+)
 
 SUMMARY_SYSTEM = """You compress a comic story so a later scene can stay consistent.
 Reply with prose only, under 180 words. Keep names, places, the protagonist's situation,
@@ -462,8 +463,7 @@ def parse_scene(
         raise ValueError("scene prose is missing")
     if previous and not allow_repeat and _too_much_like_previous(prose, previous, overlap):
         raise RepeatedProse(
-            "prose repeats the previous scene. Write what this action changes, "
-            "and make the page show that same moment."
+            "prose repeats the previous scene. Write what this action changes, and make the page show that same moment."
         )
     page = _refuse_json_tail(_page_prompt(data))
     if len(page) < 8:
@@ -478,7 +478,7 @@ def parse_scene(
             "seed": None,
         }
     ]
-    ended = bool(data.get("ended", False))
+    ended = _bool(data.get("ended"))
     if ended and not allow_end:
         raise ValueError("this scene is not allowed to end the story")
     raw_choices = data.get("choices", data.get("options", []))
@@ -571,6 +571,10 @@ def readable_phrase(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def readable_phrases(items: list) -> list[str]:
+    return [text for item in items if (text := readable_phrase(item))]
+
+
 def apply_state(current: list[str] | None, add: list[str], remove: list[str]) -> list[str]:
     def same(left: str, right: str) -> bool:
         a = left.casefold().strip()
@@ -580,9 +584,9 @@ def apply_state(current: list[str] | None, add: list[str], remove: list[str]) ->
         # The model often extends a sidebar line instead of copying it.
         return len(a) >= 12 and len(b) >= 12 and (a in b or b in a)
 
-    kept = [readable_phrase(item) for item in (current or []) if readable_phrase(str(item))]
-    gone = [readable_phrase(item) for item in remove if readable_phrase(str(item))]
-    added = [readable_phrase(item) for item in add if readable_phrase(str(item))]
+    kept = readable_phrases(current or [])
+    gone = readable_phrases(remove)
+    added = readable_phrases(add)
     kept = [item for item in kept if not any(same(item, drop) for drop in gone)]
     seen = {item.casefold() for item in kept}
     for item in added:
@@ -639,8 +643,7 @@ def parse_opening(
         scene["cue"] = "the opening"
     if not allow_repeat and _opening_misses_bible(scene["prose"], bible, overlap):
         raise ThinOpening(
-            "the opening leaves out the world described in the lore. "
-            "Use those anchor points in the prose."
+            "the opening leaves out the world described in the lore. Use those anchor points in the prose."
         )
     return bible, scene
 
@@ -908,11 +911,7 @@ def next_messages(session: dict[str, Any], action: str) -> list[dict[str, str]]:
     narration = bible.get("narration_style") or ""
     music = bible.get("music_style") or bible.get("music_theme") or "none yet"
     narration_line = f"NARRATION: {narration}\n" if narration else ""
-    voice_note = (
-        " Prose follows the WRITING line. The narration line is the speaker."
-        if narration
-        else ""
-    )
+    voice_note = " Prose follows the WRITING line. The narration line is the speaker." if narration else ""
     body = (
         f"THEME: {session['theme']}\n\n"
         f"PROTAGONIST LOOK: {bible['protagonist']}\n"
@@ -961,10 +960,7 @@ def repair_messages(previous: list[dict[str, str]], error: str, reply: str = "")
         {"role": "assistant", "content": reply.strip() or "{}"},
         {
             "role": "user",
-            "content": (
-                "That reply could not be used because: "
-                f"{error}. Reply again with only the JSON object."
-            ),
+            "content": (f"That reply could not be used because: {error}. Reply again with only the JSON object."),
         },
     ]
 

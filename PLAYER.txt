@@ -8,8 +8,8 @@ WebView2 is already on most Windows 10 and 11 PCs. If the game asks for it,
 install it from Microsoft and start again. Windows may ask for confirmation
 before it runs this program.
 
-Start NeuralComic.exe. The first time, the game downloads the story, page,
-and narration tools. That is a few gigabytes, and it shows on a Preparing
+Start NeuralComic.exe. The first time, the game downloads the story and
+page tools. That is a few gigabytes, and it shows on a Preparing
 screen. When that finishes, open the model menu at the top and choose a
 story model. The game asks before it downloads a file. The world list
 appears once that model is on this PC. The first window can take a moment
@@ -17,8 +17,8 @@ to open.
 
 Page, voice, and music are in that same menu. The first download includes
 a music model when one fits on this PC. eSpeak NG is the instant voice.
-Supertonic 3 is the fast voice. Both come with the tools. Chatterbox
-installs its voice program the first time you choose it, then the weights.
+Supertonic 3 is the fast voice. Each downloads its tools when you choose
+it. Chatterbox and VoxCPM2 share a separate voice program.
 ACE-Step and ACE-Step XL install their music program the same way. Q4
 fetches its small runner with its weights.
 If a page, a narration, or a loop fails, you can skip it and keep the scene.

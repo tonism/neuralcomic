@@ -7,15 +7,43 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from neuralcomic import director
 
 SKIP = {
-    "You", "The", "A", "An", "His", "Her", "Your", "They", "It", "This", "That",
-    "Then", "But", "And", "In", "On", "At", "Of", "To", "For", "With", "From",
-    "When", "Where", "What", "Who", "How", "No", "Yes", "He", "She", "One",
+    "You",
+    "The",
+    "A",
+    "An",
+    "His",
+    "Her",
+    "Your",
+    "They",
+    "It",
+    "This",
+    "That",
+    "Then",
+    "But",
+    "And",
+    "In",
+    "On",
+    "At",
+    "Of",
+    "To",
+    "For",
+    "With",
+    "From",
+    "When",
+    "Where",
+    "What",
+    "Who",
+    "How",
+    "No",
+    "Yes",
+    "He",
+    "She",
+    "One",
 }
 
 
@@ -67,7 +95,9 @@ def report(path: Path) -> None:
         last = scenes[-1] if scenes else {}
         last_prose = last.get("prose") or ""
         last_overlap = director.prose_overlap(last_prose, anchor) if last_prose else 0.0
-        last_names = sorted(name for name in named if last_prose and re.search(r"\b" + re.escape(name) + r"\b", last_prose))
+        last_names = sorted(
+            name for name in named if last_prose and re.search(r"\b" + re.escape(name) + r"\b", last_prose)
+        )
         mean = sum(words) / len(words) if words else 0.0
         print(
             f"SCORE scenes={len([item for item in scenes if item.get('prose')])}/5 "

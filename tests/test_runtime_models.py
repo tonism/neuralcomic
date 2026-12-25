@@ -28,35 +28,25 @@ def stand_in_library(root: Path) -> ModelLibrary:
 
 class PlacementTests(unittest.TestCase):
     def test_moe_stays_off_a_small_gpu(self):
-        ok, reason = runtime_models.placement(
-            "moe", 20 * GB, "gpu", 4 * GB, 20 * GB, present=True
-        )
+        ok, reason = runtime_models.placement("moe", 20 * GB, "gpu", 4 * GB, 20 * GB, present=True)
         self.assertFalse(ok)
         self.assertIn("GPU", reason)
 
     def test_moe_hybrid_fits_when_ram_is_free(self):
-        ok, _reason = runtime_models.placement(
-            "moe", 20 * GB, "hybrid", 4 * GB, 22 * GB, present=True
-        )
+        ok, _reason = runtime_models.placement("moe", 20 * GB, "hybrid", 4 * GB, 22 * GB, present=True)
         self.assertTrue(ok)
 
     def test_moe_hybrid_is_disabled_when_ram_is_tight(self):
-        ok, reason = runtime_models.placement(
-            "moe", 20 * GB, "hybrid", 4 * GB, 8 * GB, present=True
-        )
+        ok, reason = runtime_models.placement("moe", 20 * GB, "hybrid", 4 * GB, 8 * GB, present=True)
         self.assertFalse(ok)
         self.assertIn("RAM", reason)
 
     def test_small_dense_model_can_use_the_gpu(self):
-        ok, _reason = runtime_models.placement(
-            "dense", 2_740_937_888, "gpu", 4_200_000_000, 20 * GB, present=True
-        )
+        ok, _reason = runtime_models.placement("dense", 2_740_937_888, "gpu", 4_200_000_000, 20 * GB, present=True)
         self.assertTrue(ok)
 
     def test_missing_file_is_not_selectable(self):
-        ok, reason = runtime_models.placement(
-            "voice", 0, "cpu", 4 * GB, 20 * GB, present=False
-        )
+        ok, reason = runtime_models.placement("voice", 0, "cpu", 4 * GB, 20 * GB, present=False)
         self.assertFalse(ok)
         self.assertEqual(reason, "Not on this PC")
 
@@ -67,12 +57,8 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(info["reason"], "Not on this PC")
 
     def test_a_model_that_cannot_split_has_no_mixed_placement(self):
-        mixed = runtime_models.describe(
-            "voice", 2 * GB, "hybrid", 4 * GB, 20 * GB, present=True, splits=False
-        )
-        gpu = runtime_models.describe(
-            "voice", 2 * GB, "gpu", 4 * GB, 20 * GB, present=True, splits=False
-        )
+        mixed = runtime_models.describe("voice", 2 * GB, "hybrid", 4 * GB, 20 * GB, present=True, splits=False)
+        gpu = runtime_models.describe("voice", 2 * GB, "gpu", 4 * GB, 20 * GB, present=True, splits=False)
         self.assertFalse(mixed["supported"])
         self.assertIn("GPU", mixed["reason"])
         self.assertTrue(gpu["fits"])
@@ -86,14 +72,12 @@ class PlacementTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         self.assertIsNone(module.card_window_gb(None))
-        free = 4 * (1024 ** 3)
+        free = 4 * (1024**3)
         self.assertAlmostEqual(module.card_window_gb(free), 4 - (640 / 1024))
         self.assertEqual(module.card_window_gb(100 * 1024 * 1024), 0.0)
 
     def test_cpu_only_voice_rejects_gpu(self):
-        ok, reason = runtime_models.placement(
-            "voice", 114_000_000, "gpu", 4 * GB, 20 * GB, present=True, cpu_only=True
-        )
+        ok, reason = runtime_models.placement("voice", 114_000_000, "gpu", 4 * GB, 20 * GB, present=True, cpu_only=True)
         self.assertFalse(ok)
         self.assertIn("RAM", reason)
 
@@ -148,22 +132,50 @@ class PlacementTests(unittest.TestCase):
         self.assertFalse(info["fits"])
         self.assertEqual(info["reason"], "Needs more RAM")
         self.assertEqual(info["ram_bytes"], weight)
-        clear = runtime_models.describe("music", weight, "cpu", 19 * GB, weight + runtime_models._ram_floor(), present=True)
+        clear = runtime_models.describe(
+            "music", weight, "cpu", 19 * GB, weight + runtime_models._ram_floor(), present=True
+        )
         self.assertTrue(clear["fits"])
 
     def test_image_stack_does_not_fit_entirely_on_a_6gb_card(self):
-        ok, _reason = runtime_models.placement(
-            "image", 8_300_000_000, "gpu", 4 * GB, 20 * GB, present=True
-        )
+        ok, _reason = runtime_models.placement("image", 8_300_000_000, "gpu", 4 * GB, 20 * GB, present=True)
         self.assertFalse(ok)
 
 
 class HoldTests(unittest.TestCase):
     def test_a_held_page_keeps_the_scene_back(self):
-        self.assertTrue(pipeline_waits(True, True, True, True, False, False))
-        self.assertFalse(pipeline_waits(True, True, False, True, False, True))
-        self.assertFalse(pipeline_waits(True, True, False, False, False, False))
-        self.assertTrue(pipeline_waits(True, True, True, False, False, True))
+        from neuralcomic import scene_media
+
+        def run(held):
+            events = []
+
+            def complete(media, names, completed):
+                for name in names:
+                    events.append(name)
+                    completed(name)
+
+            def progress(phase, detail, *args, **kwargs):
+                if kwargs.get("visible"):
+                    events.append("open")
+
+            with (
+                patch.object(scene_media, "SceneMedia") as media,
+                patch.object(scene_media, "_run_phase", side_effect=complete),
+                patch.object(runtime_models, "holds", side_effect=held.__contains__),
+                patch.object(runtime_models, "active_device", return_value="gpu"),
+                patch.object(runtime_models, "scene_schedule", return_value={"voice_after_page": True}),
+                patch.object(scene_media.residency, "set_phase"),
+            ):
+                media.return_value.prepare.return_value = {"page", "narration"}
+                scene_media.render(
+                    {"id": "story"}, 0, progress, media_seconds=lambda _: 1, arm_background=lambda _: None
+                )
+            return events
+
+        self.assertEqual(run({"image", "voice"}), ["page", "narration"])
+        self.assertEqual(run({"voice"}), ["page", "narration"])
+        self.assertEqual(run(set()), ["open", "page", "open", "open", "narration"])
+        self.assertEqual(run({"image"}), ["page", "open", "open", "narration"])
 
     def test_hold_survives_a_model_change(self):
         import tempfile
@@ -188,12 +200,6 @@ class HoldTests(unittest.TestCase):
             finally:
                 runtime_models.free_memory = original
                 runtime_models._root_override = None
-
-
-def pipeline_waits(need_image, need_audio, hold_image, hold_audio, image_done, audio_done):
-    from neuralcomic.pipeline import scene_waits
-
-    return scene_waits(need_image, need_audio, hold_image, hold_audio, image_done, audio_done)
 
 
 def packed(roles, setup, memory):
@@ -233,11 +239,14 @@ class ScheduleTests(unittest.TestCase):
         self.assertFalse(plan["keep_text"])
         self.assertFalse(plan["keep_image"])
         self.assertTrue(plan["stop_image_for_music"])
-        self.assertEqual([item["roles"] for item in plan["moments"]], [
-            ["text"],
-            ["image", "voice"],
-            ["music"],
-        ])
+        self.assertEqual(
+            [item["roles"] for item in plan["moments"]],
+            [
+                ["text"],
+                ["image", "voice"],
+                ["music"],
+            ],
+        )
 
     def test_small_models_stay_up_and_a_cpu_loop_joins_the_page(self):
         plan = runtime_models.schedule(
@@ -272,6 +281,23 @@ class ScheduleTests(unittest.TestCase):
         self.assertTrue(plan["release_text_before_music"])
         self.assertFalse(plan["stop_image_for_music"])
         self.assertEqual(plan["moments"][2]["roles"], ["image", "music"])
+
+    def test_narration_waits_when_it_does_not_fit_beside_the_page(self):
+        plan = runtime_models.schedule(
+            {
+                "text": {"gpu": 2, "ram": 0},
+                "image": {"gpu": 5, "ram": 0},
+                "voice": {"gpu": 4, "ram": 0},
+                "music": {"gpu": 4, "ram": 1},
+            },
+            vram_room=6,
+            ram_room=32,
+        )
+        self.assertTrue(plan["voice_after_page"])
+        self.assertEqual(
+            [item["roles"] for item in plan["moments"]],
+            [["text"], ["image"], ["voice"], ["music"]],
+        )
 
 
 class ShownTimeTests(unittest.TestCase):
@@ -341,6 +367,7 @@ class ShownTimeTests(unittest.TestCase):
             patch.object(pipeline, "_media_seconds", side_effect=warm),
             patch.object(pipeline.runtime_models, "holds", side_effect=held_voice),
             patch.object(pipeline, "_music_after_page", return_value=True),
+            patch.object(pipeline, "_voice_after_page", return_value=False),
         ):
             # Held page 8 and held narration 55 share one moment. The loop is not held.
             self.assertEqual(pipeline.shown_seconds(), 75.0)
@@ -381,13 +408,20 @@ class ShownTimeTests(unittest.TestCase):
             self.assertEqual(pipeline._media_seconds("image"), 28.0)
 
     def test_catchup_time_is_what_a_queued_choice_still_waits_for(self):
-        from neuralcomic.pipeline import tail_seconds
+        from neuralcomic.scene_media import tail_seconds
 
         # Voice still speaking, then a GPU loop that has not started.
         self.assertEqual(tail_seconds(0, 12, 30, True), 42)
         # A CPU loop is already beside the voice.
         self.assertEqual(tail_seconds(0, 12, 30, False), 30)
         self.assertEqual(tail_seconds(0, 0, 0, True), 0)
+        self.assertEqual(tail_seconds(10, 12, 30, True, True), 52)
+
+    def test_held_narration_follows_the_page_when_they_do_not_fit_together(self):
+        from neuralcomic.pipeline import until_shown
+
+        # Nothing is held. The page, then the narration, then the loop: 20+30+10.
+        self.assertEqual(until_shown(80, 20, 30, False, False, 10, False, True, True), 20)
 
 
 class SelectionTests(unittest.TestCase):
@@ -432,9 +466,11 @@ class SelectionTests(unittest.TestCase):
             splits=True,
             absent_reason=lambda: "Not on this PC.",
         )
-        with patch.object(runtime_models, "_by_id", return_value={"ace-step": option}), patch.object(
-            runtime_models, "budget_memory", return_value=(8 * GB, 8 * GB, 32 * GB, 32 * GB)
-        ), patch("neuralcomic.music_setup.tool_ready", return_value=False):
+        with (
+            patch.object(runtime_models, "_by_id", return_value={"ace-step": option}),
+            patch.object(runtime_models, "budget_memory", return_value=(8 * GB, 8 * GB, 32 * GB, 32 * GB)),
+            patch("neuralcomic.music_setup.tool_ready", return_value=False),
+        ):
             with self.assertRaises(ValueError) as caught:
                 runtime_models.require_choice("music", "ace-step", "cpu")
         self.assertIn("music program", str(caught.exception))
@@ -514,13 +550,15 @@ class RecommendationTests(unittest.TestCase):
                 ],
             }
 
-        picks = runtime_models.recommendations([
-            row("tiny", 1 * GB, True, True, 1 * GB, tag="Unfunctional"),
-            row("small", 3 * GB, True, True, 3 * GB),
-            row("mid", 7 * GB, False, True, 4 * GB),
-            row("big", 20 * GB, False, True, 4 * GB),
-            row("skip", 2 * GB, True, True, 2 * GB, tag="Not recommended"),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                row("tiny", 1 * GB, True, True, 1 * GB, tag="Unfunctional"),
+                row("small", 3 * GB, True, True, 3 * GB),
+                row("mid", 7 * GB, False, True, 4 * GB),
+                row("big", 20 * GB, False, True, 4 * GB),
+                row("skip", 2 * GB, True, True, 2 * GB, tag="Not recommended"),
+            ]
+        )
         self.assertEqual(picks["speed"], "small")
         self.assertEqual(picks["quality"], "mid")
 
@@ -529,13 +567,20 @@ class RecommendationTests(unittest.TestCase):
             devices = []
             for device in ("gpu", "hybrid", "cpu"):
                 info = runtime_models.describe(
-                    "dense", size, device, 6 * GB, 32 * GB, present=True,
+                    "dense",
+                    size,
+                    device,
+                    6 * GB,
+                    32 * GB,
+                    present=True,
                 )
-                devices.append({
-                    "id": device,
-                    "fits": info["fits"],
-                    "gpu_bytes": info["gpu_bytes"],
-                })
+                devices.append(
+                    {
+                        "id": device,
+                        "fits": info["fits"],
+                        "gpu_bytes": info["gpu_bytes"],
+                    }
+                )
             return {
                 "id": model_id,
                 "bytes": size,
@@ -545,10 +590,12 @@ class RecommendationTests(unittest.TestCase):
                 "devices": devices,
             }
 
-        picks = runtime_models.recommendations([
-            described("huge", 22 * GB),
-            described("small", 4 * GB),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                described("huge", 22 * GB),
+                described("small", 4 * GB),
+            ]
+        )
         self.assertEqual(picks["speed"], "small")
         self.assertEqual(picks["quality"], "small")
 
@@ -567,12 +614,14 @@ class RecommendationTests(unittest.TestCase):
                 ],
             }
 
-        picks = runtime_models.recommendations([
-            row("none", 0, False, False, 0, "none"),
-            row("espeak", 0, False, False, 0, "espeak"),
-            row("supertonic", 1 * GB, False, False, 0, "supertonic"),
-            row("chatter", 3 * GB, False, True, 2 * GB, "chatterbox"),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                row("none", 0, False, False, 0, "none"),
+                row("espeak", 0, False, False, 0, "espeak"),
+                row("supertonic", 1 * GB, False, False, 0, "supertonic"),
+                row("chatter", 3 * GB, False, True, 2 * GB, "chatterbox"),
+            ]
+        )
         self.assertEqual(picks["speed"], "espeak")
         self.assertEqual(picks["quality"], "chatter")
 
@@ -596,12 +645,14 @@ class RecommendationTests(unittest.TestCase):
             item["cpu_only"] = engine in {"espeak", "supertonic"}
             return item
 
-        picks = runtime_models.recommendations([
-            cpu_row("none", 0, "none"),
-            cpu_row("espeak", 8_000_000, "espeak"),
-            cpu_row("supertonic", 200_000_000, "supertonic"),
-            row("chatter", 3 * GB, "chatterbox"),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                cpu_row("none", 0, "none"),
+                cpu_row("espeak", 8_000_000, "espeak"),
+                cpu_row("supertonic", 200_000_000, "supertonic"),
+                row("chatter", 3 * GB, "chatterbox"),
+            ]
+        )
         self.assertEqual(picks["speed"], "espeak")
         self.assertEqual(picks["quality"], "supertonic")
         self.assertNotIn("cpu_speed", picks)
@@ -616,17 +667,29 @@ class RecommendationTests(unittest.TestCase):
                 "builtin": False,
                 "engine": "llm",
                 "devices": [
-                    {"id": "gpu", "fits": gpu_fits and not cpu_only, "supported": not cpu_only, "gpu_bytes": size if gpu_fits and not cpu_only else 0},
-                    {"id": "hybrid", "fits": hybrid_fits and not cpu_only, "supported": not cpu_only, "gpu_bytes": gpu_bytes},
+                    {
+                        "id": "gpu",
+                        "fits": gpu_fits and not cpu_only,
+                        "supported": not cpu_only,
+                        "gpu_bytes": size if gpu_fits and not cpu_only else 0,
+                    },
+                    {
+                        "id": "hybrid",
+                        "fits": hybrid_fits and not cpu_only,
+                        "supported": not cpu_only,
+                        "gpu_bytes": gpu_bytes,
+                    },
                     {"id": "cpu", "fits": True, "supported": True, "gpu_bytes": 0},
                 ],
             }
 
-        picks = runtime_models.recommendations([
-            row("instant", 8_000_000, False, False, 0, cpu_only=True),
-            row("small", 3 * GB, True, True, 3 * GB),
-            row("mid", 7 * GB, False, True, 4 * GB),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                row("instant", 8_000_000, False, False, 0, cpu_only=True),
+                row("small", 3 * GB, True, True, 3 * GB),
+                row("mid", 7 * GB, False, True, 4 * GB),
+            ]
+        )
         self.assertEqual(picks["speed"], "small")
         self.assertEqual(picks["quality"], "mid")
 
@@ -640,17 +703,24 @@ class RecommendationTests(unittest.TestCase):
                 "builtin": False,
                 "engine": engine,
                 "devices": [
-                    {"id": "gpu", "fits": not blocked, "supported": not blocked, "gpu_bytes": size if not blocked else 0},
+                    {
+                        "id": "gpu",
+                        "fits": not blocked,
+                        "supported": not blocked,
+                        "gpu_bytes": size if not blocked else 0,
+                    },
                     {"id": "hybrid", "fits": True, "supported": not blocked, "gpu_bytes": size // 2},
                     {"id": "cpu", "fits": True, "supported": True, "gpu_bytes": 0},
                 ],
             }
 
-        picks = runtime_models.recommendations([
-            row("espeak", 8_000_000, "espeak", cpu_only=True),
-            row("supertonic", 200_000_000, "supertonic", cpu_only=True),
-            row("chatter", 3 * GB, "chatterbox"),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                row("espeak", 8_000_000, "espeak", cpu_only=True),
+                row("supertonic", 200_000_000, "supertonic", cpu_only=True),
+                row("chatter", 3 * GB, "chatterbox"),
+            ]
+        )
         self.assertEqual(picks["speed"], "espeak")
         self.assertEqual(picks["quality"], "chatter")
 
@@ -669,10 +739,12 @@ class RecommendationTests(unittest.TestCase):
                 ],
             }
 
-        picks = runtime_models.recommendations([
-            row("supertonic", 8 * GB, True, False, False, 0),
-            row("chatter", 3 * GB, False, True, True, 3 * GB),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                row("supertonic", 8 * GB, True, False, False, 0),
+                row("chatter", 3 * GB, False, True, True, 3 * GB),
+            ]
+        )
         self.assertEqual(picks["speed"], "supertonic")
         self.assertEqual(picks["quality"], "chatter")
 
@@ -691,11 +763,13 @@ class RecommendationTests(unittest.TestCase):
                 ],
             }
 
-        picks = runtime_models.recommendations([
-            row("espeak", 24_000_000, "espeak", cpu_only=True),
-            row("supertonic", 145_000_000, "supertonic", cpu_only=True),
-            row("chatter", 3 * GB, "chatterbox", gpu=True),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                row("espeak", 24_000_000, "espeak", cpu_only=True),
+                row("supertonic", 145_000_000, "supertonic", cpu_only=True),
+                row("chatter", 3 * GB, "chatterbox", gpu=True),
+            ]
+        )
         self.assertEqual(picks["speed"], "supertonic")
         self.assertEqual(picks["quality"], "chatter")
 
@@ -714,18 +788,22 @@ class RecommendationTests(unittest.TestCase):
                 ],
             }
 
-        picks = runtime_models.recommendations([
-            row("small", 4 * GB),
-            row("mid", 12 * GB),
-            row("light", 1 * GB, cpu_only=True),
-            row("rich", 2 * GB, cpu_only=True),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                row("small", 4 * GB),
+                row("mid", 12 * GB),
+                row("light", 1 * GB, cpu_only=True),
+                row("rich", 2 * GB, cpu_only=True),
+            ]
+        )
         self.assertEqual(picks["speed"], "light")
         self.assertEqual(picks["quality"], "rich")
-        missed = runtime_models.recommendations([
-            row("small", 4 * GB),
-            row("huge", 40 * GB, cpu_fits=False),
-        ])
+        missed = runtime_models.recommendations(
+            [
+                row("small", 4 * GB),
+                row("huge", 40 * GB, cpu_fits=False),
+            ]
+        )
         self.assertEqual(missed["speed"], "")
         self.assertEqual(missed["quality"], "")
 
@@ -743,11 +821,13 @@ class RecommendationTests(unittest.TestCase):
                 ],
             }
 
-        picks = runtime_models.recommendations([
-            row("q4", 3 * GB, True, False, 0, hybrid_supported=False),
-            row("base", 10 * GB, False, True, 4 * GB),
-            row("xl", 21 * GB, False, True, 4 * GB),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                row("q4", 3 * GB, True, False, 0, hybrid_supported=False),
+                row("base", 10 * GB, False, True, 4 * GB),
+                row("xl", 21 * GB, False, True, 4 * GB),
+            ]
+        )
         self.assertEqual(picks["speed"], "q4")
         self.assertEqual(picks["quality"], "q4")
 
@@ -765,38 +845,42 @@ class RecommendationTests(unittest.TestCase):
                 ],
             }
 
-        picks = runtime_models.recommendations([
-            row("mid", 7 * GB, 4 * GB),
-            row("big", 20 * GB, 4 * GB),
-        ])
+        picks = runtime_models.recommendations(
+            [
+                row("mid", 7 * GB, 4 * GB),
+                row("big", 20 * GB, 4 * GB),
+            ]
+        )
         self.assertEqual(picks["speed"], "mid")
         self.assertEqual(picks["quality"], "mid")
 
     def test_a_model_that_fits_nowhere_is_not_recommended(self):
-        picks = runtime_models.recommendations([
-            {
-                "id": "huge",
-                "bytes": 40 * GB,
-                "builtin": False,
-                "engine": "llm",
-                "devices": [
-                    {"id": "gpu", "fits": False, "gpu_bytes": 0},
-                    {"id": "hybrid", "fits": False, "gpu_bytes": 0},
-                    {"id": "cpu", "fits": False, "gpu_bytes": 0},
-                ],
-            },
-            {
-                "id": "small",
-                "bytes": 4 * GB,
-                "builtin": False,
-                "engine": "llm",
-                "devices": [
-                    {"id": "gpu", "fits": True, "gpu_bytes": 4 * GB},
-                    {"id": "hybrid", "fits": True, "gpu_bytes": 4 * GB},
-                    {"id": "cpu", "fits": True, "gpu_bytes": 0},
-                ],
-            },
-        ])
+        picks = runtime_models.recommendations(
+            [
+                {
+                    "id": "huge",
+                    "bytes": 40 * GB,
+                    "builtin": False,
+                    "engine": "llm",
+                    "devices": [
+                        {"id": "gpu", "fits": False, "gpu_bytes": 0},
+                        {"id": "hybrid", "fits": False, "gpu_bytes": 0},
+                        {"id": "cpu", "fits": False, "gpu_bytes": 0},
+                    ],
+                },
+                {
+                    "id": "small",
+                    "bytes": 4 * GB,
+                    "builtin": False,
+                    "engine": "llm",
+                    "devices": [
+                        {"id": "gpu", "fits": True, "gpu_bytes": 4 * GB},
+                        {"id": "hybrid", "fits": True, "gpu_bytes": 4 * GB},
+                        {"id": "cpu", "fits": True, "gpu_bytes": 0},
+                    ],
+                },
+            ]
+        )
         self.assertEqual(picks["speed"], "small")
         self.assertEqual(picks["quality"], "small")
 
@@ -807,20 +891,32 @@ class RecommendationTests(unittest.TestCase):
         def device(device_id, fits, gpu, ram):
             return {"id": device_id, "fits": fits, "supported": True, "gpu_bytes": gpu, "ram_bytes": ram}
 
-        text = model("mid", "llm", [
-            device("gpu", False, 7, 0),
-            device("hybrid", True, 4, 3),
-            device("cpu", True, 0, 7),
-        ])
-        image = model("page", "image", [
-            device("gpu", True, 2, 0),
-            device("hybrid", True, 2, 0),
-            device("cpu", True, 0, 2),
-        ])
-        voice = model("supertonic", "supertonic", [
-            device("gpu", False, 1, 0),
-            device("cpu", True, 0, 1),
-        ])
+        text = model(
+            "mid",
+            "llm",
+            [
+                device("gpu", False, 7, 0),
+                device("hybrid", True, 4, 3),
+                device("cpu", True, 0, 7),
+            ],
+        )
+        image = model(
+            "page",
+            "image",
+            [
+                device("gpu", True, 2, 0),
+                device("hybrid", True, 2, 0),
+                device("cpu", True, 0, 2),
+            ],
+        )
+        voice = model(
+            "supertonic",
+            "supertonic",
+            [
+                device("gpu", False, 1, 0),
+                device("cpu", True, 0, 1),
+            ],
+        )
         roles = [
             {"id": "text", "models": [text]},
             {"id": "image", "models": [image]},
@@ -856,14 +952,16 @@ class RecommendationTests(unittest.TestCase):
                 ],
             }
 
-        roles = [{
-            "id": "music",
-            "models": [
-                model("none", "none", False),
-                model("ace-step-q4", "acestep", True),
-                model("ace-step", "acestep", False),
-            ],
-        }]
+        roles = [
+            {
+                "id": "music",
+                "models": [
+                    model("none", "none", False),
+                    model("ace-step-q4", "acestep", True),
+                    model("ace-step", "acestep", False),
+                ],
+            }
+        ]
         wide = {"vram": {"total": 8, "others": 1}, "ram": {"total": 32, "others": 2}}
         pick = runtime_models.suggested_setup(roles, wide)["music"]
         self.assertEqual(pick["id"], "ace-step-q4")
@@ -965,16 +1063,23 @@ class QuietMemoryTests(unittest.TestCase):
         self.assertIn("ace_step_run.py", runtime_models._RAM_SCRIPT)
         self.assertIn("ace-lm", runtime_models._RAM_SCRIPT)
         self.assertIn("ace-synth", runtime_models._RAM_SCRIPT)
+
     def test_a_scene_in_progress_keeps_the_quiet_reading(self):
         vram, ram, quiet = runtime_models.shown_budget(
-            668 * 1024 * 1024, 13 * GB, (4 * GB, 28 * GB), busy=True,
+            668 * 1024 * 1024,
+            13 * GB,
+            (4 * GB, 28 * GB),
+            busy=True,
         )
         self.assertEqual((vram, ram), (4 * GB, 28 * GB))
         self.assertEqual(quiet, (4 * GB, 28 * GB))
 
     def test_a_quiet_moment_replaces_the_remembered_reading(self):
         vram, ram, quiet = runtime_models.shown_budget(
-            5 * GB, 30 * GB, (4 * GB, 28 * GB), busy=False,
+            5 * GB,
+            30 * GB,
+            (4 * GB, 28 * GB),
+            busy=False,
         )
         self.assertEqual((vram, ram), (5 * GB, 30 * GB))
         self.assertEqual(quiet, (5 * GB, 30 * GB))
@@ -1030,8 +1135,8 @@ class QuietMemoryTests(unittest.TestCase):
         self.assertEqual(free, 14 * 1_000_000)
 
     def test_sold_capacity_is_the_binary_size(self):
-        self.assertEqual(runtime_models._box_gb(6 * 1024 ** 3), "6 GB")
-        self.assertEqual(runtime_models._box_gb(24 * 1024 ** 3), "24 GB")
+        self.assertEqual(runtime_models._box_gb(6 * 1024**3), "6 GB")
+        self.assertEqual(runtime_models._box_gb(24 * 1024**3), "24 GB")
         self.assertEqual(runtime_models._box_gb(33202128 * 1024), "32 GB")
 
 

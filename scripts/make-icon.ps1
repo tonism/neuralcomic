@@ -1,5 +1,5 @@
 # Renders neuralcomic/assets/icon.svg into icon-*.png and neuralcomic.ico.
-# Needs Microsoft Edge for SVG rasterizing. Small sizes get a heavier stroke so the pages stay legible.
+# Needs Microsoft Edge for SVG rasterizing. 24 and 32 use icon-small.svg (simpler network), 16 uses icon-tiny.svg (no network).
 param(
     [string]$Edge = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 )
@@ -8,20 +8,27 @@ Add-Type -AssemblyName System.Drawing
 
 $root = Split-Path -Parent $PSScriptRoot
 $assets = Join-Path $root "neuralcomic\assets"
-$source = Get-Content (Join-Path $assets "icon.svg") -Raw
-$match = [regex]::Match($source, 'scale\(([\d.]+)\)')
-$scale = [double]$match.Groups[1].Value
 
-# stroke width in pixels of the 256 render, per output size
-$strokes = @{ 256 = 6; 128 = 7; 64 = 9; 48 = 10; 32 = 13; 24 = 15; 16 = 17 }
+# black edge around the nib in output pixels, per output size
+$edges = @{ 256 = 3; 128 = 2; 64 = 1.5; 48 = 1.25; 32 = 1; 24 = 1; 16 = 0.75 }
+# the nib spans y 141 to 870 and is centered on x 512
+$nibTop = 141
+$nibHeight = 729
+$nibCenter = 512
 
 $work = Join-Path $env:TEMP "neuralcomic-icon"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
-function Render-Svg([double]$strokePx, [string]$png) {
-    $local = ($strokePx / $scale).ToString("0.00", [Globalization.CultureInfo]::InvariantCulture)
-    $svg = [regex]::Replace($source, '(stroke="#e8e2d6" stroke-width=")[\d.]+', "`${1}$local")
-    $svgPath = Join-Path $work "icon-$strokePx.svg"
+function Render-Svg([int]$size, [string]$png) {
+    $name = if ($size -le 16) { "icon-tiny.svg" } elseif ($size -le 32) { "icon-small.svg" } else { "icon.svg" }
+    $svg = Get-Content (Join-Path $assets $name) -Raw
+    $pad = $nibHeight * $edges[$size] / ($size - 2 * $edges[$size])
+    $side = $nibHeight + 2 * $pad
+    $box = [string]::Format([Globalization.CultureInfo]::InvariantCulture, 'viewBox="{0:0.##} {1:0.##} {2:0.##} {2:0.##}"', ($nibCenter - $side / 2), ($nibTop - $pad), $side)
+    $stroke = (2 * $pad).ToString("0.##", [Globalization.CultureInfo]::InvariantCulture)
+    $svg = [regex]::Replace($svg, 'viewBox="[^"]+"', $box)
+    $svg = [regex]::Replace($svg, '(id="edge"[^>]*? stroke-width=")[\d.]+', "`${1}$stroke")
+    $svgPath = Join-Path $work "icon-$size.svg"
     Set-Content -Path $svgPath -Value $svg -Encoding UTF8
     if (Test-Path $png) { Remove-Item $png }
     $uri = ([Uri]$svgPath).AbsoluteUri
@@ -91,11 +98,11 @@ function Get-IconDib([string]$pngPath) {
     return ,$bytes
 }
 
-$sizes = @($strokes.Keys | Sort-Object)
+$sizes = @($edges.Keys | Sort-Object)
 $images = New-Object System.Collections.Generic.List[byte[]]
 foreach ($size in $sizes) {
     $render = Join-Path $work "render-$size.png"
-    Render-Svg $strokes[$size] $render
+    Render-Svg $size $render
     $png = Join-Path $assets "icon-$size.png"
     if ($size -eq 256) { Copy-Item $render $png -Force } else { Resize-Png $render $size $png }
     $images.Add((Get-IconDib $png))

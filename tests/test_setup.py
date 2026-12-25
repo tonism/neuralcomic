@@ -115,8 +115,13 @@ class InstallTests(unittest.TestCase):
                     raise AssertionError(dest.name)
 
             installer = Installer(Path(folder), fetch=fetch)
-            installer._install()
             vendor = Path(folder) / "vendor"
+            partial = vendor / "downloads" / "voice.whl.part"
+            partial.parent.mkdir(parents=True)
+            partial.write_bytes(b"resume")
+            installer._run()
+            self.assertEqual(partial.read_bytes(), b"resume")
+            self.assertEqual(list(partial.parent.iterdir()), [partial])
             self.assertTrue(tools_ready(vendor))
             self.assertTrue(voice_needed("supertonic", vendor))
             self.assertTrue(voice_needed("espeak", vendor))
@@ -227,6 +232,7 @@ class InstallTests(unittest.TestCase):
 
     def test_a_stopped_download_stays_on_the_preparing_screen(self):
         with tempfile.TemporaryDirectory() as folder:
+
             def fetch(url, dest, on_progress=None):
                 raise RuntimeError("download stopped early (1 of 9 bytes)")
 

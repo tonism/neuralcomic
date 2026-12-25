@@ -13,18 +13,25 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 
-from neuralcomic import __version__
+from neuralcomic import __version__, model_metadata
+from neuralcomic.json_store import write_json
+from neuralcomic.model_metadata import (
+    USER_AGENT as _USER_AGENT,
+    model_card as _card,
+    normalize_sha256 as _normalize_sha256,
+    tree_sizes as _tree_sizes,
+)
+
 
 class DownloadCancelled(Exception):
     """The player stopped this download. A partial file stays so it can resume."""
 
 
 log = logging.getLogger("neuralcomic.models")
-_USER_AGENT = f"neuralcomic/{__version__}"
 
 ROLES = ("text", "image", "voice", "music")
 # Named files for path lookups. The player starts with nothing selected.
@@ -54,18 +61,17 @@ def huggingface_url(repo: str, revision: str, filename: str) -> str:
     return f"https://huggingface.co/{repo}/resolve/{quote(revision, safe='')}/{quote(filename, safe='/')}"
 
 
-_SIZE_LOCK = threading.Lock()
-_sizes_loaded = False
-_sizes: dict[str, int] = {}
+_sizes = model_metadata.MetadataCache(model_metadata.positive_size, 0)
+_hashes = model_metadata.MetadataCache(_normalize_sha256, "")
+_lengths = model_metadata.RemoteLengths()
+
+
+def _metadata_key(repo: str, revision: str, filename: str) -> str:
+    return f"{repo}@{revision or 'main'}/{filename}"
 
 
 def _size_key(item: ModelFile) -> str:
-    return f"{item.repo}@{item.revision}/{item.filename}"
-
-
-def _size_file(root: Path | None = None) -> Path:
-    base = root or config_root()
-    return base / "vendor" / "models" / "hf-cache" / "sizes.json"
+    return _metadata_key(item.repo, item.revision, item.filename)
 
 
 def config_root() -> Path:
@@ -74,107 +80,46 @@ def config_root() -> Path:
     return config.ROOT
 
 
-def _load_sizes() -> None:
-    global _sizes_loaded
-    if _sizes_loaded:
-        return
-    path = _size_file()
-    found: dict[str, int] = {}
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = {}
-        if isinstance(data, dict):
-            for key, value in data.items():
-                number = _as_int(value)
-                if number > 0:
-                    found[str(key)] = number
-    _sizes.clear()
-    _sizes.update(found)
-    _sizes_loaded = True
+def _size_file(root: Path | None = None) -> Path:
+    return model_metadata.cache_dir(root or config_root()) / "sizes.json"
+
+
+def _hash_file(root: Path | None = None) -> Path:
+    return model_metadata.cache_dir(root or config_root()) / "hashes.json"
 
 
 def cached_remote_size(item: ModelFile) -> int:
     if not item.repo or not item.filename:
         return 0
-    with _SIZE_LOCK:
-        _load_sizes()
-        return _sizes.get(_size_key(item), 0)
+    return _sizes.get(_size_file(), _size_key(item))
 
 
 def remember_remote_size(item: ModelFile, size: int) -> None:
-    if size <= 0 or not item.repo or not item.filename:
-        return
-    with _SIZE_LOCK:
-        _load_sizes()
-        _sizes[_size_key(item)] = int(size)
-        path = _size_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(_sizes), encoding="utf-8")
-
-
-_HASH_LOCK = threading.Lock()
-_hashes_loaded = False
-_hashes: dict[str, str] = {}
-
-
-def _hash_file(root: Path | None = None) -> Path:
-    base = root or config_root()
-    return base / "vendor" / "models" / "hf-cache" / "hashes.json"
-
-
-def _load_hashes() -> None:
-    global _hashes_loaded
-    if _hashes_loaded:
-        return
-    path = _hash_file()
-    found: dict[str, str] = {}
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = {}
-        if isinstance(data, dict):
-            for key, value in data.items():
-                digest = _normalize_sha256(str(value))
-                if digest:
-                    found[str(key)] = digest
-    _hashes.clear()
-    _hashes.update(found)
-    _hashes_loaded = True
+    if item.repo and item.filename:
+        _sizes.update(_size_file(), {_size_key(item): size})
 
 
 def cached_remote_hash(item: ModelFile) -> str:
     if not item.repo or not item.filename:
         return ""
-    with _HASH_LOCK:
-        _load_hashes()
-        return _hashes.get(_size_key(item), "")
+    return _hashes.get(_hash_file(), _size_key(item))
 
 
 def remember_remote_hash(item: ModelFile, digest: str) -> None:
-    digest = _normalize_sha256(digest)
-    if not digest or not item.repo or not item.filename:
-        return
-    with _HASH_LOCK:
-        _load_hashes()
-        if _hashes.get(_size_key(item)) == digest:
-            return
-        _hashes[_size_key(item)] = digest
-        path = _hash_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(_hashes), encoding="utf-8")
+    if item.repo and item.filename:
+        _hashes.update(_hash_file(), {_size_key(item): digest})
 
 
-def _normalize_sha256(value: str) -> str:
-    text = (value or "").strip().lower()
-    if text.startswith("sha256:"):
-        text = text.split(":", 1)[1].strip()
-    return text if re.fullmatch(r"[0-9a-f]{64}", text) else ""
-
-
-_WEIGHT_SUFFIXES = {".gguf", ".safetensors", ".onnx"}
+def _remember_listing(repo: str, revision: str, listing: dict[str, tuple[int, str]]) -> None:
+    sizes = {}
+    hashes = {}
+    for filename, (size, digest) in listing.items():
+        key = _metadata_key(repo, revision, filename)
+        sizes[key] = size
+        if digest:
+            hashes[key] = digest
+    _sizes.update(_size_file(), sizes)
+    _hashes.update(_hash_file(), hashes)
 
 
 def _needs_remote_size(item: ModelFile) -> bool:
@@ -183,9 +128,7 @@ def _needs_remote_size(item: ModelFile) -> bool:
     A missing sidecar used to leave the whole model unsized, so Chatterbox
     and the larger music models showed no download size.
     """
-    if item.ready() or cached_remote_size(item) > 0 or not item.repo or not item.filename:
-        return False
-    return True
+    return bool(item.repo and item.filename) and not cached_remote_size(item) and not item.ready()
 
 
 def remote_sizes_known(models: list[CatalogModel]) -> bool:
@@ -198,44 +141,8 @@ def remote_sizes_known(models: list[CatalogModel]) -> bool:
     return True
 
 
-def _tree_sizes(repo: str, revision: str) -> dict[str, tuple[int, str]]:
-    """File size and content sha256 for one repo revision.
-
-    The sha256 is the LFS oid. Hugging Face's ETag is a different hash, so a
-    download is checked against the oid and not against that header. A small
-    file with no LFS oid has a size and an empty hash.
-    """
-    url = (
-        "https://huggingface.co/api/models/"
-        f"{quote(repo, safe='/')}/tree/{quote(revision or 'main', safe='')}?recursive=1"
-    )
-    response = httpx.get(url, follow_redirects=True, timeout=20, headers={"User-Agent": _USER_AGENT})
-    response.raise_for_status()
-    body = response.json()
-    if not isinstance(body, list):
-        return {}
-    found: dict[str, tuple[int, str]] = {}
-    for item in body:
-        if not isinstance(item, dict) or item.get("type") != "file":
-            continue
-        path = str(item.get("path") or "")
-        size = _as_int(item.get("size"))
-        lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else {}
-        digest = _normalize_sha256(str(lfs.get("oid") or ""))
-        if path and size > 0:
-            found[path] = (size, digest)
-    return found
-
-
 def _head_size(item: ModelFile) -> int:
-    response = httpx.head(
-        huggingface_url(item.repo, item.revision, item.filename),
-        follow_redirects=True,
-        timeout=12,
-        headers={"User-Agent": _USER_AGENT},
-    )
-    response.raise_for_status()
-    return _as_int(response.headers.get("content-length")) or _as_int(response.headers.get("x-linked-size"))
+    return model_metadata.head_size(huggingface_url(item.repo, item.revision, item.filename))
 
 
 def prefetch_remote_sizes(models: list[CatalogModel]) -> bool:
@@ -246,31 +153,25 @@ def prefetch_remote_sizes(models: list[CatalogModel]) -> bool:
     those sizes for fit and for the recommendations. Returns True when
     every missing file has a size.
     """
-    pending: list[ModelFile] = []
+    groups: dict[tuple[str, str], dict[str, ModelFile]] = {}
     for option in models:
         if option.builtin or option.folder:
             continue
         for item in option.files:
             if _needs_remote_size(item):
-                pending.append(item)
-    if not pending:
-        return True
-    groups: dict[tuple[str, str], list[ModelFile]] = {}
-    for item in pending:
-        groups.setdefault((item.repo, item.revision or "main"), []).append(item)
+                key = (item.repo, item.revision or "main")
+                groups.setdefault(key, {})[item.filename] = item
 
-    def fetch(key: tuple[str, str], items: list[ModelFile]) -> None:
+    def fetch(key: tuple[str, str], items: dict[str, ModelFile]) -> None:
         repo, revision = key
         try:
             sizes = _tree_sizes(repo, revision)
         except (httpx.HTTPError, ValueError, OSError, TypeError):
             sizes = {}
-        for item in items:
-            size, digest = sizes.get(item.filename, (0, ""))
-            remember_remote_size(item, size)
-            remember_remote_hash(item, digest)
-        for item in items:
-            if cached_remote_size(item) > 0:
+        found = {name: sizes[name] for name in items if name in sizes}
+        _remember_listing(repo, revision, found)
+        for name, item in items.items():
+            if name in found or cached_remote_size(item) > 0:
                 continue
             try:
                 remember_remote_size(item, _head_size(item))
@@ -284,72 +185,17 @@ def prefetch_remote_sizes(models: list[CatalogModel]) -> bool:
         workers.append(worker)
     for worker in workers:
         worker.join(30)
-    return all(cached_remote_size(item) > 0 for item in pending)
-
-
-_LENGTHS: dict[str, int] = {}
-_LENGTHS_STARTED: set[str] = set()
-_LENGTHS_LOCK = threading.Lock()
+    return all(cached_remote_size(item) > 0 for items in groups.values() for item in items.values())
 
 
 def remote_lengths(urls: list[str]) -> dict[str, int]:
     """Content length for each address, cached. A miss is zero."""
-    pending = [url for url in urls if url and url not in _LENGTHS]
-
-    def fetch(url: str) -> None:
-        try:
-            response = httpx.head(
-                url,
-                follow_redirects=True,
-                timeout=12,
-                headers={"User-Agent": _USER_AGENT},
-            )
-            response.raise_for_status()
-            size = _as_int(response.headers.get("content-length")) or _as_int(response.headers.get("x-linked-size"))
-        except (httpx.HTTPError, ValueError, OSError):
-            size = 0
-        if size > 0:
-            _LENGTHS[url] = size
-
-    workers = []
-    for url in pending:
-        worker = threading.Thread(target=fetch, args=(url,), daemon=True)
-        worker.start()
-        workers.append(worker)
-    for worker in workers:
-        worker.join(20)
-    return {url: _LENGTHS.get(url, 0) for url in urls}
+    return _lengths.lookup(urls, wait=True)
 
 
 def ensure_remote_lengths(urls: list[str]) -> dict[str, int]:
     """Start a size lookup for any new address and return what is already known."""
-    pending: list[str] = []
-    with _LENGTHS_LOCK:
-        for url in urls:
-            if url and url not in _LENGTHS and url not in _LENGTHS_STARTED:
-                _LENGTHS_STARTED.add(url)
-                pending.append(url)
-
-    def fetch(url: str) -> None:
-        try:
-            response = httpx.head(
-                url,
-                follow_redirects=True,
-                timeout=12,
-                headers={"User-Agent": _USER_AGENT},
-            )
-            response.raise_for_status()
-            size = _as_int(response.headers.get("content-length")) or _as_int(response.headers.get("x-linked-size"))
-        except (httpx.HTTPError, ValueError, OSError):
-            size = 0
-        with _LENGTHS_LOCK:
-            if size > 0:
-                _LENGTHS[url] = size
-            _LENGTHS_STARTED.discard(url)
-
-    for url in pending:
-        threading.Thread(target=fetch, args=(url,), daemon=True).start()
-    return {url: _LENGTHS.get(url, 0) for url in urls}
+    return _lengths.lookup(urls, wait=False)
 
 
 def weight_ready(path: Path, *, minimum: int = _MIN_WEIGHT) -> bool:
@@ -466,7 +312,9 @@ class CatalogModel:
             if self.engine == "supertonic":
                 from neuralcomic import config
 
-                return all((root / name).is_file() and (root / name).stat().st_size > 1000 for name in config.SUPERTONIC_FILES)
+                return all(
+                    (root / name).is_file() and (root / name).stat().st_size > 1000 for name in config.SUPERTONIC_FILES
+                )
             if self.engine == "espeak":
                 return (root / "espeak-ng.exe").is_file() and (root / "espeak-ng-data" / "phontab").is_file()
             return file_ready(root / "model.int8.onnx", 10_000_000)
@@ -623,9 +471,15 @@ _QWEN_ENCODER = "unsloth/Qwen3-4B-GGUF@22c9fc8a8c7700b76a1789366280a6a5a1ad1120/
 _VL_ENCODER = "Qwen/Qwen3-VL-4B-Instruct-GGUF@1cd86afb9a95c410a6038ab3b40d8b578c892266/Qwen3VL-4B-Instruct-Q8_0.gguf"
 _FLAN = "google/flan-t5-large@0613663d0d48ea86ba8cb3d7a44f0f65dc596a2a/model.safetensors"
 _ZIMAGE_VAE = "Comfy-Org/Z-Image@94d47a468ec820d29a5dc09d4642539d76d49542/split_files/vae/ae.safetensors"
-_ZIMAGE_ENCODER = "unsloth/Qwen3-4B-Instruct-2507-GGUF@a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-_QWEN21_VAE = "Comfy-Org/Qwen-Image-2.1@aacf31a6d48e707f352ecba714cee0680da3479b/vae/qwen_image_2.1_vae_bf16.safetensors"
-_QWEN21_ENCODER = "unsloth/Qwen3-VL-8B-Instruct-GGUF@b93a7ee713758252c555be4210c00540df954dc2/Qwen3-VL-8B-Instruct-Q4_K_M.gguf"
+_ZIMAGE_ENCODER = (
+    "unsloth/Qwen3-4B-Instruct-2507-GGUF@a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+)
+_QWEN21_VAE = (
+    "Comfy-Org/Qwen-Image-2.1@aacf31a6d48e707f352ecba714cee0680da3479b/vae/qwen_image_2.1_vae_bf16.safetensors"
+)
+_QWEN21_ENCODER = (
+    "unsloth/Qwen3-VL-8B-Instruct-GGUF@b93a7ee713758252c555be4210c00540df954dc2/Qwen3-VL-8B-Instruct-Q4_K_M.gguf"
+)
 _ANIMA_VAE = "QuantStack/Qwen-Image-GGUF@257f261fa92593bed760aa6fa3f7921a49fea00f/VAE/Qwen_Image-VAE.safetensors"
 _ANIMA_ENCODER = "circlestone-labs/Anima@f973fc41ec7545364ac9776c2440285f43ff2a30/split_files/text_encoders/qwen_3_06b_base.safetensors"
 # Hugging Face base-model id → (steps, extra files). The card names the base model.
@@ -770,9 +624,7 @@ def _ace_shared(name: str) -> bool:
 def _music_specs() -> dict[str, dict]:
     turbo_files = tuple((name, _ACE_MAIN, name) for name in _MUSIC_FILES[_ACE_MAIN])
     shared = tuple((name, _ACE_MAIN, name) for name in _MUSIC_FILES[_ACE_MAIN] if _ace_shared(name))
-    xl_files = shared + tuple(
-        (f"acestep-v15-xl-turbo/{name}", _ACE_XL, name) for name in _XL_FILES
-    )
+    xl_files = shared + tuple((f"acestep-v15-xl-turbo/{name}", _ACE_XL, name) for name in _XL_FILES)
     return {
         _ACE_MAIN: {
             "id": "ace-step",
@@ -790,12 +642,14 @@ def _music_specs() -> dict[str, dict]:
             "files": tuple((f"ace-step-q4/{name}", _ACE_Q4, name) for name in _Q4_FILES),
         },
     }
+
+
 _SKIP_REPO_FILES = {".gitattributes", "README.md", "LICENSE", "LICENSE.md", "NOTICE.md"}
 _MOE_CACHE: dict[tuple[str, int, int], bool] = {}
 # Ids already saved by the game. A new file gets an id from its filename.
 # Older filenames of a seat map to the same id, so a saved list picks up the
 # file and the note that the game now ships.
-_KNOWN_IDS = {
+_KNOWN_STORIES = {
     # Kept so a saved Falcon row still parses as the retired seat.
     "Falcon-H1-0.5B-Instruct-Q4_K_M.gguf": "falcon-h1-0.5b",
     "granite-4.1-3b-Q3_K_M.gguf": "granite-4.1-3b",
@@ -807,6 +661,9 @@ _KNOWN_IDS = {
     "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf": "qwen36-35b",
     "Qwen3.6-35B-A3B-UD-IQ1_M.gguf": "qwen36-35b",
     "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": "qwen4-35b",
+}
+_KNOWN_IDS = {
+    **_KNOWN_STORIES,
     "flux-2-klein-4b-Q8_0.gguf": "flux2-klein",
     "flux-2-klein-4b-Q4_K_M.gguf": "flux2-klein",
     "flux-3-image-klein-UD-Q4_K_XL.gguf": "flux3-klein",
@@ -1266,37 +1123,14 @@ def repo_weight_files(names: list[str]) -> list[str]:
     return kept
 
 
-def _card(repo: str, root: Path) -> dict | None:
-    cache = root / "vendor" / "models" / "hf-cache" / (repo.replace("/", "__") + ".json")
-    if cache.is_file():
-        try:
-            return json.loads(cache.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-    try:
-        response = httpx.get(
-            f"https://huggingface.co/api/models/{repo}",
-            headers={"User-Agent": _USER_AGENT},
-            timeout=15,
-            follow_redirects=True,
-        )
-        response.raise_for_status()
-        data = response.json()
-    except (httpx.HTTPError, json.JSONDecodeError, ValueError):
-        return None
-    try:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(data), encoding="utf-8")
-    except OSError:
-        pass
-    return data
-
-
 def _base_models(card: dict) -> list[str]:
-    raw = (card.get("cardData") or {}).get("base_model") or []
+    data = card.get("cardData")
+    raw = data.get("base_model") if isinstance(data, dict) else None
     if isinstance(raw, str):
         raw = [raw]
-    return [str(item) for item in raw if str(item).strip()]
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, str) and item.strip()]
 
 
 _SOURCES = {"hf", "kokoro", "supertonic", "espeak", "windows", "none"}
@@ -1380,8 +1214,12 @@ def _entry_model(entry: dict, root: Path) -> CatalogModel:
     repo, revision, filename = parse_source(target)
     page_repo = repo
     page = _PAGE.get(repo)
+    music = _music_specs().get(repo)
     card = None
-    if page is None and repo not in _VOICE_FILES and repo not in _music_specs():
+    # Story GGUFs, unknown image fine-tunes, and unknown voice repos are
+    # identified from the Hugging Face model card. Known page, voice, and
+    # music repos already name their role.
+    if page is None and music is None and repo not in _VOICE_FILES:
         card = _card(repo, root)
         if card is not None:
             for base in _base_models(card):
@@ -1419,7 +1257,6 @@ def _entry_model(entry: dict, root: Path) -> CatalogModel:
             flags=_FLAGS.get(page_repo, ()),
             sampler=_SAMPLER.get(page_repo, "euler"),
         )
-    music = _music_specs().get(repo)
     if music is not None and not filename:
         files = []
         for local, file_repo, file_name in music["files"]:
@@ -1461,15 +1298,24 @@ def _entry_model(entry: dict, root: Path) -> CatalogModel:
     pipeline = str((card or {}).get("pipeline_tag") or "")
     if voice_names is not None or (not filename and pipeline == "text-to-speech"):
         if voice_names is None and card is not None:
-            voice_names = repo_weight_files([item.get("rfilename", "") for item in card.get("siblings") or []])
+            siblings = card.get("siblings")
+            if isinstance(siblings, list):
+                voice_names = repo_weight_files(
+                    [
+                        item["rfilename"]
+                        for item in siblings
+                        if isinstance(item, dict)
+                        and isinstance(item.get("rfilename"), str)
+                        and item["rfilename"].strip()
+                    ]
+                )
         voice_names = voice_names or []
-        files = [
-            _file_from_source(f"{repo}@{revision}/{name}", "voice", root)
-            for name in voice_names
-        ]
+        files = [_file_from_source(f"{repo}@{revision}/{name}", "voice", root) for name in voice_names]
         if not files:
             raise ValueError(f"{repo} has no voice files")
-        model_id = _KNOWN_IDS.get(files[0].path.name) or re.sub(r"[^a-z0-9]+", "-", repo.split("/")[-1].lower()).strip("-")
+        model_id = _KNOWN_IDS.get(files[0].path.name) or re.sub(r"[^a-z0-9]+", "-", repo.split("/")[-1].lower()).strip(
+            "-"
+        )
         return CatalogModel(
             id=model_id,
             role="voice",
@@ -1627,7 +1473,7 @@ def _model_list(path: Path) -> list | None:
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         log.warning("models.json could not be read; leaving it alone")
         return None
     if not isinstance(data, dict):
@@ -1674,7 +1520,6 @@ class ModelLibrary:
         self.root = root
         self.template = template
         self._lock = threading.Lock()
-        self._fetch_lock = threading.Lock()
         self._state = {
             "downloading": False,
             "error": False,
@@ -1704,14 +1549,9 @@ class ModelLibrary:
         if existing is None:
             return
         merged = _merge_catalog(existing, baked)
-        text = json.dumps({"models": merged}, indent=2) + "\n"
-        try:
-            if dest.is_file() and dest.read_text(encoding="utf-8") == text:
-                return
-        except OSError:
+        if existing == merged and dest.is_file():
             return
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text, encoding="utf-8")
+        write_json(dest, {"models": merged}, indent=2)
         log.info("wrote %s", dest)
 
     def ensure_file(self) -> None:
@@ -1735,7 +1575,7 @@ class ModelLibrary:
         try:
             data = json.loads(source.read_text(encoding="utf-8"))
             return parse_catalog(data, self.root)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             log.error("models.json: %s", exc)
             self._set(error=True, message="models.json could not be read. See neuralcomic.log.")
             return []
@@ -1828,10 +1668,7 @@ class ModelLibrary:
             self._set(downloading=False, message="")
             return
         planned = planned_download_bytes(entries)
-        names = []
-        for entry, _item in jobs:
-            if entry.name not in names:
-                names.append(entry.name)
+        names = list(dict.fromkeys(entry.name for entry, _item in jobs))
         label = join_names(names)
         self._set(
             downloading=True,
@@ -1850,7 +1687,7 @@ class ModelLibrary:
                 url = huggingface_url(item.repo, item.revision, item.filename)
                 log.info("downloading %s from %s", item.path.name, url)
 
-                def on_progress(received: int, total: int, done: int = completed) -> None:
+                def on_progress(received: int, total: int, done: int = completed, model: CatalogModel = entry) -> None:
                     overall = done + received
                     overall_total = max(planned, done + total) if total else max(planned, overall)
                     if overall_total:
@@ -1860,8 +1697,8 @@ class ModelLibrary:
                     self._set(
                         downloading=True,
                         error=False,
-                        role=entry.role,
-                        model=entry.id,
+                        role=model.role,
+                        model=model.id,
                         label=label,
                         received=overall,
                         total=overall_total,
@@ -1912,57 +1749,8 @@ class ModelLibrary:
             log.info("ready %s", item.path)
 
     def download_entry(self, entry: CatalogModel) -> None:
-        missing = entry.missing_files()
-        if not missing:
-            self._set(downloading=False, message="")
-            return
-        self._set(
-            downloading=True,
-            error=False,
-            role=entry.role,
-            model=entry.id,
-            label=entry.name,
-            received=0,
-            total=0,
-            message=f"Downloading {entry.name}",
-        )
-        completed = 0
-        try:
-            for item in missing:
-                url = huggingface_url(item.repo, item.revision, item.filename)
-                log.info("downloading %s from %s", item.path.name, url)
+        self.download_entries([entry])
 
-                def on_progress(received: int, total: int, done: int = completed) -> None:
-                    overall = done + received
-                    overall_total = done + total if total else 0
-                    if overall_total:
-                        message = f"Downloading {entry.name}, {_size(overall)} of {_size(overall_total)}"
-                    else:
-                        message = f"Downloading {entry.name}, {_size(overall)}"
-                    self._set(
-                        downloading=True,
-                        error=False,
-                        label=entry.name,
-                        received=overall,
-                        total=overall_total,
-                        message=message,
-                    )
-
-                download_file(url, item.path, on_progress=on_progress, sha256=item.sha256)
-                if not item.ready():
-                    raise RuntimeError(f"{item.path.name} is not a usable model file")
-                completed += item.path.stat().st_size
-                log.info("ready %s", item.path)
-        except Exception:
-            log.exception("download failed for %s", entry.name)
-            self._set(downloading=False, error=True, message=f"Could not download {entry.name}. See neuralcomic.log.")
-            raise
-        finally:
-            with self._lock:
-                if self._state["downloading"]:
-                    self._state["downloading"] = False
-                    if not self._state["error"]:
-                        self._state["message"] = ""
 
 def join_names(names: list[str]) -> str:
     if len(names) <= 1:
@@ -1988,7 +1776,7 @@ _GH_RELEASE = re.compile(
     r"^https://github\.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/releases/download/(?P<tag>[^/]+)/(?P<name>[^/?#]+)$"
 )
 _GH_LOCK = threading.Lock()
-_gh_digests: dict[tuple[str, str, str], dict[str, str] | None] = {}
+_gh_digests: dict[tuple[str, str, str], dict[str, str]] = {}
 
 
 def _published_sha256(url: str) -> str:
@@ -2006,22 +1794,20 @@ def _published_sha256(url: str) -> str:
     if huggingface:
         return _huggingface_sha256(
             huggingface.group("repo"),
-            huggingface.group("revision"),
+            unquote(huggingface.group("revision")),
             huggingface.group("filename"),
         )
     return ""
 
 
 def _github_release_sha256(match: re.Match[str]) -> str:
-    from urllib.parse import unquote
-
     owner, repo, tag = match.group("owner"), match.group("repo"), unquote(match.group("tag"))
     name = unquote(match.group("name"))
     key = (owner, repo, tag)
     with _GH_LOCK:
         cached = _gh_digests.get(key)
-    if cached is None and key not in _gh_digests:
-        found: dict[str, str] | None = {}
+    if cached is None:
+        found: dict[str, str] = {}
         api = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{quote(tag, safe='')}"
         try:
             response = httpx.get(
@@ -2033,29 +1819,24 @@ def _github_release_sha256(match: re.Match[str]) -> str:
             response.raise_for_status()
             body = response.json()
             assets = body.get("assets") if isinstance(body, dict) else None
-            if isinstance(assets, list):
-                for asset in assets:
-                    if not isinstance(asset, dict):
-                        continue
-                    digest = _normalize_sha256(str(asset.get("digest") or ""))
-                    asset_name = str(asset.get("name") or "")
-                    if digest and asset_name:
-                        found[asset_name] = digest
-            else:
-                found = None
+            if not isinstance(assets, list):
+                return ""
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                digest = _normalize_sha256(asset.get("digest"))
+                asset_name = str(asset.get("name") or "")
+                if digest and asset_name:
+                    found[asset_name] = digest
         except (httpx.HTTPError, ValueError, OSError, TypeError):
-            found = None
+            return ""
         with _GH_LOCK:
             _gh_digests[key] = found
         cached = found
-    if not cached:
-        return ""
     return cached.get(name, "")
 
 
 def _huggingface_sha256(repo: str, revision: str, filename: str) -> str:
-    from urllib.parse import unquote
-
     filename = unquote(filename)
     item = ModelFile(Path(filename), repo, filename, revision or "main", "", 0)
     cached = cached_remote_hash(item)
@@ -2065,10 +1846,7 @@ def _huggingface_sha256(repo: str, revision: str, filename: str) -> str:
         listing = _tree_sizes(repo, revision or "main")
     except (httpx.HTTPError, ValueError, OSError, TypeError):
         return ""
-    for path, (size, digest) in listing.items():
-        listed = ModelFile(Path(path), repo, path, revision or "main", "", 0)
-        remember_remote_size(listed, size)
-        remember_remote_hash(listed, digest)
+    _remember_listing(repo, revision, listing)
     return cached_remote_hash(item)
 
 
@@ -2118,7 +1896,6 @@ def _download_huggingface(
     match = _HF_RESOLVE.match((url or "").strip().split("?", 1)[0])
     if match is None:
         return False
-    from urllib.parse import unquote
 
     _prepare_xet_cache()
     try:
@@ -2167,16 +1944,18 @@ def _download_huggingface(
     stage.mkdir(parents=True, exist_ok=True)
     try:
         try:
-            got = Path(hf_hub_download(
-                repo,
-                filename,
-                revision=revision,
-                local_dir=stage,
-                token=token,
-                tqdm_class=_FetchBar,
-                library_name="neuralcomic",
-                library_version=__version__,
-            ))
+            got = Path(
+                hf_hub_download(
+                    repo,
+                    filename,
+                    revision=revision,
+                    local_dir=stage,
+                    token=token,
+                    tqdm_class=_FetchBar,
+                    library_name="neuralcomic",
+                    library_version=__version__,
+                )
+            )
         except DownloadCancelled:
             raise
         except RuntimeError:
@@ -2219,7 +1998,9 @@ def download_file(
     headers = {"User-Agent": _USER_AGENT}
     token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     if token:
-        headers["Authorization"] = f"Bearer {token}"
+        target = httpx.URL(url)
+        if target.scheme == "https" and target.host == "huggingface.co" and target.port in (None, 443):
+            headers["Authorization"] = f"Bearer {token}"
     owns_client = client is None
     if client is None:
         client = httpx.Client(
@@ -2232,18 +2013,43 @@ def download_file(
         if resumed is not None:
             total, done = resumed
             _download_in_pieces(
-                url, dest, total, done, headers, client, on_progress, should_stop, expected, allow_fallback=False,
+                url,
+                dest,
+                total,
+                done,
+                headers,
+                client,
+                on_progress,
+                should_stop,
+                expected,
+                allow_fallback=False,
             )
             return
         folder = _parts_dir(dest)
         if folder.exists():
             shutil.rmtree(folder, ignore_errors=True)
         split = _download_one_stream(
-            url, dest, headers, client, on_progress, should_stop, expected, allow_split=True,
+            url,
+            dest,
+            headers,
+            client,
+            on_progress,
+            should_stop,
+            expected,
+            allow_split=True,
         )
         if split:
             _download_in_pieces(
-                url, dest, split, [], headers, client, on_progress, should_stop, expected, allow_fallback=True,
+                url,
+                dest,
+                split,
+                [],
+                headers,
+                client,
+                on_progress,
+                should_stop,
+                expected,
+                allow_fallback=True,
             )
     finally:
         if owns_client:
@@ -2264,38 +2070,35 @@ def _download_one_stream(
     """Download on one connection. Returns the file size when it should be split instead."""
     partial = dest.with_name(dest.name + ".part")
     existing = partial.stat().st_size if partial.is_file() else 0
-    request_headers = dict(headers)
-    if existing:
-        request_headers["Range"] = f"bytes={existing}-"
     digest = hashlib.sha256()
 
-    def feed(blob: bytes) -> None:
-        if expected:
-            digest.update(blob)
-
-    def hash_file(path: Path) -> None:
-        with path.open("rb") as handle:
-            while True:
-                block = handle.read(8 * 1024 * 1024)
-                if not block:
-                    break
-                feed(block)
-
-    with client.stream("GET", url, headers=request_headers) as response:
-        if response.status_code == 416 and existing:
-            received, total = existing, existing
-            if expected:
-                hash_file(partial)
-        else:
+    # A 416 only means the range was refused. Unless the server confirms EOF,
+    # close that response and retry once without Range, keeping the partial
+    # intact until a successful response arrives.
+    for offset in (existing, 0) if existing else (0,):
+        request_headers = {**headers, "Range": f"bytes={offset}-"} if offset else headers
+        with client.stream("GET", url, headers=request_headers) as response:
+            if offset and response.status_code == 416:
+                size = re.fullmatch(r"bytes \*/(\d+)", response.headers.get("content-range", "").strip(), re.I)
+                if not size or int(size[1]) != offset:
+                    if should_stop and should_stop():
+                        raise DownloadCancelled()
+                    continue
+                received = total = offset
+                if on_progress is not None:
+                    on_progress(received, total)
+                if expected:
+                    with partial.open("rb") as handle:
+                        digest = hashlib.file_digest(handle, "sha256")
+                break
             response.raise_for_status()
-            received, total, mode = _resume_state(response, existing)
-            if mode == "wb" and partial.exists():
-                partial.unlink()
-                received = 0
+            received, total, mode = _resume_state(response, offset)
             if allow_split and mode == "wb" and total >= _PARALLEL_MIN and _ranges_ok(response):
+                partial.unlink(missing_ok=True)
                 return total
-            if mode == "ab" and expected and partial.is_file():
-                hash_file(partial)
+            if mode == "ab" and expected:
+                with partial.open("rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256")
             with partial.open(mode) as handle:
                 if on_progress is not None:
                     on_progress(received, total)
@@ -2305,19 +2108,20 @@ def _download_one_stream(
                     if not chunk:
                         continue
                     handle.write(chunk)
-                    feed(chunk)
+                    if expected:
+                        digest.update(chunk)
                     if should_stop and should_stop():
                         raise DownloadCancelled()
                     received += len(chunk)
                     if on_progress is not None:
                         on_progress(received, total)
-        if total and received != total:
-            raise RuntimeError(f"download stopped early ({received} of {total} bytes)")
-        if expected and digest.hexdigest() != expected:
-            partial.unlink(missing_ok=True)
-            raise RuntimeError(f"checksum mismatch for {dest.name}")
+            break
+    if not received or (total and received != total):
+        raise RuntimeError(f"download stopped early ({received} of {total} bytes)")
+    if expected and digest.hexdigest() != expected:
+        partial.unlink(missing_ok=True)
+        raise RuntimeError(f"checksum mismatch for {dest.name}")
     _reject_download(partial, dest)
-    dest.unlink(missing_ok=True)
     partial.replace(dest)
     return 0
 
@@ -2391,7 +2195,10 @@ def _download_in_pieces(
                 report()
 
     if pending:
-        threads = [threading.Thread(target=worker, name=f"neuralcomic-download-{index}", daemon=True) for index in range(workers)]
+        threads = [
+            threading.Thread(target=worker, name=f"neuralcomic-download-{index}", daemon=True)
+            for index in range(workers)
+        ]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -2458,6 +2265,8 @@ def _fetch_piece(
         response.raise_for_status()
         if response.status_code != 206:
             raise RuntimeError(f"download stopped early (HTTP {response.status_code})")
+        if _content_range(response) != (start, end - 1, total):
+            raise _RangesRefused()
         for chunk in response.iter_bytes(_CHUNK):
             if should_stop and should_stop():
                 raise DownloadCancelled()
@@ -2538,6 +2347,7 @@ def _save_parts(folder: Path, total: int) -> None:
 
 def watch_process(proc, should_stop, on_line) -> int:
     """Wait for a program. Stop it when the player cancels, and keep its output."""
+
     def read() -> None:
         if proc.stdout is None:
             return
@@ -2558,11 +2368,22 @@ def watch_process(proc, should_stop, on_line) -> int:
     return int(proc.returncode or 0)
 
 
+def _content_range(response: httpx.Response) -> tuple[int, int, int]:
+    value = response.headers.get("content-range", "").strip()
+    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", value, re.I)
+    if not match:
+        raise RuntimeError("download returned an invalid Content-Range")
+    return int(match[1]), int(match[2]), int(match[3])
+
+
 def _resume_state(response: httpx.Response, existing: int) -> tuple[int, int, str]:
     if response.status_code == 206:
-        match = re.search(r"/(\d+)\s*$", response.headers.get("content-range", ""))
-        total = int(match.group(1)) if match else 0
+        start, end, total = _content_range(response)
+        if not existing or start != existing or end < start or end != total - 1:
+            raise RuntimeError("download returned a different byte range than requested")
         return existing, total, "ab"
+    if response.status_code != 200:
+        raise RuntimeError(f"download stopped early (HTTP {response.status_code})")
     length = response.headers.get("content-length")
     total = int(length) if length and length.isdigit() else 0
     return 0, total, "wb"

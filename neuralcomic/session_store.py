@@ -6,16 +6,31 @@ They are how a story is resumed. They are not a world simulation.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
+import threading
 import uuid
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
 from neuralcomic import config
-from neuralcomic.director import readable_phrase
+from neuralcomic.director import readable_phrases
+from neuralcomic.json_store import write_json
 
-_ID = re.compile(r"^[0-9a-f]{32}$")
+log = logging.getLogger(__name__)
+_ID = re.compile(r"[0-9a-f]{32}")
+# Windows cannot replace a file while a poll still has it open for reading.
+_file_lock = threading.Lock()
+
+
+class InvalidStory(ValueError):
+    """The transcript is unreadable or belongs to a different save folder."""
+
+
+def valid_id(session_id: str) -> bool:
+    return _ID.fullmatch(session_id) is not None
 
 
 def _now() -> str:
@@ -37,66 +52,63 @@ def new_session(theme: str) -> dict:
 
 
 def directory(session_id: str) -> Path:
-    if not _ID.match(session_id):
+    if not valid_id(session_id):
         raise ValueError("invalid session id")
     return config.SAVES / session_id
 
 
-def note_models(session: dict) -> None:
-    """Remember the story, art, and voice that just wrote this scene."""
-    from neuralcomic import runtime_models
-
-    cast = dict(session.get("models") or {})
-    for role in ("text", "image", "voice", "music"):
-        try:
-            option = runtime_models.active(role)
-        except KeyError:
-            continue
-        if option.engine == "none":
-            cast.pop(role, None)
-            continue
-        name = (option.title or "").strip()
-        if name:
-            cast[role] = name
-    if cast:
-        session["models"] = cast
-
-
 def save(session: dict) -> None:
-    session["updated"] = _now()
-    note_models(session)
-    folder = directory(session["id"])
-    folder.mkdir(parents=True, exist_ok=True)
-    target = folder / "session.json"
-    temporary = folder / "session.json.tmp"
-    temporary.write_text(json.dumps(session, indent=2), encoding="utf-8")
-    temporary.replace(target)
+    path = directory(session["id"]) / "session.json"
+    with _file_lock:
+        session["updated"] = _now()
+        write_json(path, session, indent=2)
 
 
-def load(session_id: str) -> dict:
+def _read(session_id: str) -> dict:
     path = directory(session_id) / "session.json"
-    if not path.is_file():
-        raise FileNotFoundError(session_id)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    state = data.get("state")
-    if isinstance(state, list):
-        data["state"] = [readable_phrase(item) for item in state if readable_phrase(str(item))]
+    try:
+        with _file_lock:
+            text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
+    except ValueError as exc:
+        raise InvalidStory("This story could not be read.") from exc
+    if not isinstance(data, dict) or data.get("id") != session_id:
+        raise InvalidStory("This story does not match its save folder.")
+    scenes = data.get("scenes", [])
+    if not isinstance(scenes, list) or not all(isinstance(scene, dict) for scene in scenes):
+        raise InvalidStory("This story has invalid scenes.")
+    if scenes:
+        panels = scenes[-1].get("panels", [])
+        if not isinstance(panels, list) or not all(isinstance(panel, dict) for panel in panels):
+            raise InvalidStory("This story has invalid panels.")
     return data
 
 
-def list_sessions() -> list[dict]:
+def load(session_id: str) -> dict:
+    data = _read(session_id)
+    state = data.get("state")
+    if isinstance(state, list):
+        data["state"] = readable_phrases(state)
+    return data
+
+
+def _saved_stories() -> Iterator[dict]:
+    """Ignore broken or moved saves without modifying them or hiding other stories."""
     config.SAVES.mkdir(parents=True, exist_ok=True)
-    found = []
     for folder in config.SAVES.iterdir():
-        path = folder / "session.json"
-        if not path.is_file():
+        if not valid_id(folder.name) or not folder.is_dir():
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            yield _read(folder.name)
+        except FileNotFoundError:
             continue
-        found.append(session_row(data))
-    found.sort(key=lambda item: item.get("updated") or "", reverse=True)
+        except (OSError, InvalidStory) as exc:
+            log.warning("Skipping story %s: %s", folder.name, exc)
+
+
+def list_sessions() -> list[dict]:
+    found = [session_row(data) for data in _saved_stories()]
+    found.sort(key=lambda item: str(item.get("updated") or ""), reverse=True)
     return found
 
 
@@ -122,8 +134,9 @@ def session_row(data: dict) -> dict:
 
 def delete_session(session_id: str) -> None:
     folder = directory(session_id)
-    if folder.is_dir():
-        shutil.rmtree(folder)
+    with _file_lock:
+        if folder.is_dir():
+            shutil.rmtree(folder)
 
 
 def media_names(scene: dict) -> set[str]:
@@ -168,14 +181,11 @@ def prune_finished_media(session: dict) -> None:
 
 
 def prune_saved_stories() -> None:
-    for item in list_sessions():
-        session_id = item.get("id")
-        if not isinstance(session_id, str):
-            continue
+    for session in _saved_stories():
         try:
-            prune_finished_media(load(session_id))
-        except (OSError, FileNotFoundError, ValueError):
-            continue
+            prune_finished_media(session)
+        except (OSError, ValueError) as exc:
+            log.warning("Could not prune story %s: %s", session["id"], exc)
 
 
 def scene_dir(session_id: str, scene_index: int) -> Path:

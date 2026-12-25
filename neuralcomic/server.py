@@ -5,26 +5,26 @@ from __future__ import annotations
 import logging
 import re
 import threading
-import time
-import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from functools import partial
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from neuralcomic import __version__, config, director, pipeline, residency, runtime_models, session_store, setup_tools
 from neuralcomic.engines import image as image_engine
 from neuralcomic.engines.llm import engine as llm
+from neuralcomic.jobs import Job, Jobs
 from neuralcomic.pipeline import PipelineCancelled, TurnBusy
 
 log = logging.getLogger("neuralcomic.server")
 
 _SCENE_DIR = re.compile(r"^s\d+$")
 _MEDIA_NAME = re.compile(r"^(?:p\d+\.(?:png|wav)|music\.wav)$")
-_SESSION_ID = re.compile(r"^[0-9a-f]{32}$")
+
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
@@ -32,18 +32,30 @@ async def _lifespan(_app: FastAPI):
     config.ensure_folder_files()
     residency.start_monitor()
     try:
-        text_ready = runtime_models.active("text").present
-    except KeyError:
-        text_ready = False
-    if text_ready:
-        config.start_model_fetch(pipeline.roll_themes)
-    yield
-    residency.stop_monitor()
-    image_engine.resident.stop()
+        try:
+            text_ready = runtime_models.active("text").present
+        except KeyError:
+            text_ready = False
+        if text_ready:
+            pipeline.roll_themes()
+        yield
+    finally:
+        residency.stop_monitor()
+        image_engine.resident.stop()
 
 
 app = FastAPI(title="Neural Comic", lifespan=_lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=config.STATIC), name="static")
+
+
+@app.exception_handler(session_store.InvalidStory)
+async def invalid_story(_request: Request, exc: session_store.InvalidStory) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=422)
+
+
+def _require_story_id(session_id: str) -> None:
+    if not session_store.valid_id(session_id):
+        raise HTTPException(404, "No such story")
 
 
 class RuntimeBody(BaseModel):
@@ -79,172 +91,24 @@ class StartBody(BaseModel):
     visual_style: str = Field(default="", max_length=240)
 
 
-class ActBody(BaseModel):
+class StoryBody(BaseModel):
     session_id: str
+
+
+class ActBody(StoryBody):
     action: str = Field(min_length=1, max_length=2000)
 
 
-class FinishBody(BaseModel):
-    session_id: str
-
-
-class SkipBody(BaseModel):
-    session_id: str
+class SkipBody(StoryBody):
     role: str = Field(min_length=1, max_length=16)
-
-
-class RememberBody(BaseModel):
-    session_id: str
-
-
-@dataclass
-class Job:
-    id: str
-    phase: str = "starting"
-    detail: str = "Starting"
-    done: bool = False
-    error: str | None = None
-    session_id: str | None = None
-    visible: bool = False
-    ready_panels: int = 0
-    panel_total: int = 0
-    started: float = field(default_factory=time.time)
-    expected_seconds: float | None = None
-    visual_style: str = ""
-    styles: dict = field(default_factory=dict)
-    lore: str = ""
-    tracks: dict = field(default_factory=dict)
-
-
-class Jobs:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._jobs: dict[str, Job] = {}
-
-    def create(self) -> Job:
-        job = Job(id=uuid.uuid4().hex)
-        with self._lock:
-            cutoff = time.time() - 1800
-            stale = [key for key, item in self._jobs.items() if item.done and item.started < cutoff]
-            for key in stale:
-                del self._jobs[key]
-            self._jobs[job.id] = job
-        return job
-
-    def update(
-        self,
-        job: Job,
-        phase: str,
-        detail: str,
-        ready: int = 0,
-        total: int = 0,
-        *,
-        visible: bool = False,
-        session_id: str | None = None,
-        clock: bool = False,
-        visual_style: str = "",
-        styles: dict | None = None,
-        lore: str | None = None,
-        tracks: dict | None = None,
-    ) -> None:
-        with self._lock:
-            if clock:
-                job.started = time.time()
-            job.phase = phase
-            job.detail = detail
-            job.ready_panels = ready
-            job.panel_total = total
-            if session_id:
-                job.session_id = session_id
-            if visible:
-                job.visible = True
-            if visual_style:
-                job.visual_style = visual_style
-            if styles is not None:
-                job.styles = dict(styles)
-                art = str(styles.get("art_style") or "")
-                if art:
-                    job.visual_style = art
-            if lore is not None:
-                job.lore = lore
-            if tracks is not None:
-                job.tracks = dict(tracks)
-
-    def complete(self, job: Job, *, error: str | None = None, session_id: str | None = None) -> None:
-        with self._lock:
-            if session_id:
-                job.session_id = session_id
-            job.error = error
-            job.done = True
-            if error:
-                job.phase = "error"
-            elif job.phase != "ready":
-                job.phase = "ready"
-                job.detail = "The scene is ready"
-
-    def snapshot(self, job_id: str) -> dict:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None:
-                raise KeyError(job_id)
-            return {
-                "id": job.id,
-                "phase": job.phase,
-                "detail": job.detail,
-                "done": job.done,
-                "error": job.error,
-                "session_id": job.session_id,
-                "visible": job.visible,
-                "ready_panels": job.ready_panels,
-                "panel_total": job.panel_total,
-                "started": job.started,
-                "expected_seconds": job.expected_seconds,
-                "visual_style": job.visual_style,
-                "styles": dict(job.styles),
-                "lore": job.lore,
-                "tracks": dict(job.tracks),
-            }
 
 
 jobs = Jobs()
 
 
-def _progress(job: Job):
-    def report(
-        phase: str,
-        detail: str,
-        ready: int = 0,
-        total: int = 0,
-        *,
-        visible: bool = False,
-        session_id: str | None = None,
-        clock: bool = False,
-        visual_style: str = "",
-        styles: dict | None = None,
-        lore: str | None = None,
-        tracks: dict | None = None,
-    ) -> None:
-        jobs.update(
-            job,
-            phase,
-            detail,
-            ready,
-            total,
-            visible=visible,
-            session_id=session_id,
-            clock=clock,
-            visual_style=visual_style,
-            styles=styles,
-            lore=lore,
-            tracks=tracks,
-        )
-
-    return report
-
-
-def _run(job: Job, fn) -> None:
+def _run(job: Job, fn: Callable[[Callable], dict]) -> None:
     try:
-        session = fn(_progress(job))
+        session = fn(partial(jobs.update, job))
         jobs.complete(job, session_id=session["id"])
     except TurnBusy as exc:
         jobs.complete(job, error=str(exc))
@@ -257,11 +121,14 @@ def _run(job: Job, fn) -> None:
             jobs.complete(job, error="cancelled")
             return
         log.exception("scene failed")
-        jobs.complete(job, error=str(exc), session_id=getattr(exc, "session_id", None) or job.session_id)
+        jobs.complete(
+            job, error=str(exc) or "The scene could not be made.", session_id=getattr(exc, "session_id", None)
+        )
 
 
-def _start_thread(job: Job, fn) -> None:
-    threading.Thread(target=_run, args=(job, fn), daemon=True).start()
+def _submit(job: Job, fn: Callable[[Callable], dict]) -> dict:
+    threading.Thread(target=_run, args=(job, fn), name=f"turn-{job.id[:8]}", daemon=True).start()
+    return {"job_id": job.id}
 
 
 @app.get("/")
@@ -292,7 +159,8 @@ def setup_start() -> dict:
 
 @app.get("/api/health")
 def health() -> dict:
-    missing = config.missing_assets()
+    with runtime_models.model_read():
+        missing = config.missing_assets()
     machine = config.machine_problems()
     fetch = config.model_fetch_status()
     downloading = bool(fetch["downloading"])
@@ -332,18 +200,17 @@ def sessions() -> dict:
 
 @app.delete("/api/sessions/{session_id}")
 def delete_session(session_id: str) -> dict:
-    if not _SESSION_ID.match(session_id):
-        raise HTTPException(404, "No such story")
-    if pipeline.blocks_delete(session_id):
-        raise HTTPException(409, "This story is still being made.")
-    session_store.delete_session(session_id)
+    _require_story_id(session_id)
+    with pipeline.model_gate:
+        if pipeline.blocks_delete(session_id):
+            raise HTTPException(409, "This story is still being made.")
+        session_store.delete_session(session_id)
     return {"ok": True}
 
 
 @app.get("/api/sessions/{session_id}")
 def session_detail(session_id: str) -> dict:
-    if not _SESSION_ID.match(session_id):
-        raise HTTPException(404, "No such story")
+    _require_story_id(session_id)
     try:
         data = session_store.load(session_id)
     except FileNotFoundError as exc:
@@ -389,42 +256,31 @@ def runtime_status(watch: int = 0) -> dict:
 
 @app.post("/api/runtime")
 def runtime_select(body: RuntimeBody) -> dict:
-    try:
-        before = (runtime_models.active("text").id, runtime_models.active_device("text"))
-    except KeyError:
-        before = ("", "")
     with pipeline.model_gate:
+        try:
+            with runtime_models.model_read():
+                before = (runtime_models.active(body.role).id, runtime_models.active_device(body.role))
+        except KeyError:
+            before = ("", "")
+        changed = (body.model, body.device) != before
         if body.role == "text" and pipeline.text_call_busy():
             try:
-                if (body.model, body.device) == before:
-                    pipeline.clear_queued_text()
-                else:
+                if changed:
                     pipeline.queue_text_model(body.model, body.device)
+                else:
+                    pipeline.clear_queued_text()
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
             return _runtime_view()
+        update_hold = body.hold is not None and body.role in runtime_models.HOLDS
         try:
-            current_id = runtime_models.active(body.role).id
-            current_device = runtime_models.active_device(body.role)
-        except KeyError:
-            current_id, current_device = "", ""
-        same_choice = (
-            body.role in runtime_models.HOLDS
-            and current_id
-            and body.model == current_id
-            and body.device == current_device
-            and body.hold is not None
-        )
-        try:
-            if same_choice:
+            if update_hold and not changed and before[0]:
                 snap = runtime_models.set_hold(body.role, bool(body.hold))
             else:
-                snap = runtime_models.select(body.role, body.model, body.device)
-                if body.hold is not None and body.role in runtime_models.HOLDS:
-                    snap = runtime_models.set_hold(body.role, bool(body.hold))
+                snap = runtime_models.select(body.role, body.model, body.device, hold=body.hold)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        text_changed = body.role == "text" and (body.model, body.device) != before
+        text_changed = body.role == "text" and changed
         if text_changed:
             pipeline.settle_cancel()
             pipeline.reserve_text_load()
@@ -450,7 +306,8 @@ def runtime_warm() -> dict:
     if pipeline.text_call_busy():
         return _runtime_view()
     try:
-        before = (runtime_models.active("text").id, runtime_models.active_device("text"))
+        runtime_models.active("text")
+        runtime_models.active_device("text")
     except KeyError as exc:
         raise HTTPException(400, "Choose a story model.") from exc
     with pipeline.model_gate:
@@ -465,8 +322,7 @@ def runtime_warm() -> dict:
             pipeline.warm_text_model(block=True)
         except Exception as exc:
             raise HTTPException(400, str(exc)) from exc
-        if before:
-            pipeline.offer_themes()
+        pipeline.offer_themes()
     finally:
         pipeline.release_text_load()
     return _runtime_view()
@@ -502,7 +358,9 @@ def runtime_download(body: DownloadBody) -> dict:
     if pipeline.turn_busy():
         raise HTTPException(409, "A scene is already being made.")
     try:
-        picks = [(item.role, item.model, item.device) for item in body.models] if body.models else [(body.role, body.model)]
+        picks = (
+            [(item.role, item.model, item.device) for item in body.models] if body.models else [(body.role, body.model)]
+        )
         return runtime_models.start_downloads(picks)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -510,8 +368,6 @@ def runtime_download(body: DownloadBody) -> dict:
 
 @app.post("/api/start")
 def start(body: StartBody) -> dict:
-    job = jobs.create()
-    job.expected_seconds = pipeline.shown_seconds()
     styles = {
         "writing_style": body.writing_style,
         "art_style": body.art_style or body.visual_style,
@@ -521,17 +377,15 @@ def start(body: StartBody) -> dict:
     }
     # The screen already says this. Leaving the default "Starting" made the line flip away and back.
     given = director.player_styles(styles)
-    job.detail = "Writing the styles" if director.missing_styles(given) else "Writing the world"
-    _start_thread(job, lambda progress: pipeline.begin_story(body.theme, progress, styles))
-    return {"job_id": job.id}
+    detail = "Writing the styles" if director.missing_styles(given) else "Writing the world"
+    job = jobs.create(detail=detail, expected_seconds=pipeline.shown_seconds())
+    return _submit(job, partial(pipeline.begin_story, body.theme, styles=styles))
 
 
 @app.post("/api/act")
 def act(body: ActBody) -> dict:
-    if not _SESSION_ID.match(body.session_id):
-        raise HTTPException(404, "No such story")
-    job = jobs.create()
-    job.session_id = body.session_id
+    _require_story_id(body.session_id)
+    detail = "Starting"
     dropping = pipeline.catchup_live()
     if dropping:
         pipeline.drop_catchup()
@@ -541,59 +395,55 @@ def act(body: ActBody) -> dict:
         tail = pipeline.background_remaining()
         if expect is not None and tail > 0:
             expect += tail
-        job.detail = "Finishing this scene"
-    job.expected_seconds = expect
-    _start_thread(
-        job,
-        lambda progress: pipeline.take_action(body.session_id, body.action, progress, wait=waiting),
-    )
-    return {"job_id": job.id}
+        detail = "Finishing this scene"
+    job = jobs.create(session_id=body.session_id, detail=detail, expected_seconds=expect)
+    return _submit(job, partial(pipeline.take_action, body.session_id, body.action, wait=waiting))
 
 
 @app.post("/api/remember")
-def remember(body: RememberBody) -> dict:
-    if not _SESSION_ID.match(body.session_id):
-        raise HTTPException(404, "No such story")
+def remember(body: StoryBody) -> dict:
+    _require_story_id(body.session_id)
     return pipeline.remember_story(body.session_id)
 
 
 @app.get("/api/remember/{session_id}")
 def remember_status(session_id: str) -> dict:
-    if not _SESSION_ID.match(session_id):
-        raise HTTPException(404, "No such story")
+    _require_story_id(session_id)
     return pipeline.remembering(session_id)
 
 
 @app.post("/api/skip")
 def skip(body: SkipBody) -> dict:
-    if not _SESSION_ID.match(body.session_id):
-        raise HTTPException(404, "No such story")
+    _require_story_id(body.session_id)
     try:
         session = pipeline.skip_piece(body.session_id, body.role)
     except FileNotFoundError as exc:
         raise HTTPException(404, "No such story") from exc
+    except TurnBusy as exc:
+        raise HTTPException(409, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"session_id": session["id"]}
 
 
 @app.post("/api/finish")
-def finish(body: FinishBody) -> dict:
-    if not _SESSION_ID.match(body.session_id):
-        raise HTTPException(404, "No such story")
-    job = jobs.create()
-    job.session_id = body.session_id
-    job.expected_seconds = pipeline.shown_seconds()
-    _start_thread(job, lambda progress: pipeline.finish_scene(body.session_id, progress))
-    return {"job_id": job.id}
+def finish(body: StoryBody) -> dict:
+    _require_story_id(body.session_id)
+    job = jobs.create(session_id=body.session_id, expected_seconds=pipeline.shown_seconds())
+    return _submit(job, partial(pipeline.finish_scene, body.session_id))
 
 
 def resolve_media(session_id: str, scene_dir: str, filename: str):
-    if not _SESSION_ID.match(session_id) or not _SCENE_DIR.match(scene_dir) or not _MEDIA_NAME.match(filename):
+    if (
+        not session_store.valid_id(session_id)
+        or not _SCENE_DIR.fullmatch(scene_dir)
+        or not _MEDIA_NAME.fullmatch(filename)
+    ):
         return None
-    root = (config.SAVES / session_id).resolve()
-    path = (root / scene_dir / filename).resolve()
-    if path.parent != (root / scene_dir).resolve():
+    root = config.SAVES.resolve()
+    expected = root / session_id / scene_dir / filename
+    path = expected.resolve()
+    if path != expected:
         return None
     if not path.is_file():
         return None

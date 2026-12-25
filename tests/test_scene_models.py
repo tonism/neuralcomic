@@ -4,9 +4,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from neuralcomic import pipeline, runtime_models
+from neuralcomic import pipeline, runtime_models, scene_media
 from neuralcomic.engines import image as image_engine
 from neuralcomic.engines.image import generation_body
 
@@ -15,31 +15,32 @@ class SceneTacticTests(unittest.TestCase):
     def tearDown(self):
         runtime_models.clear_scene_pin()
 
-    def _pin(self, *, keep_image: bool) -> None:
-        runtime_models.pin_scene(
-            {
-                "schedule": {"keep_image": keep_image, "keep_text": keep_image},
-                "text": {"id": "story", "device": "gpu"},
-                "image": {"id": "page", "device": "gpu", "hold": True},
-                "voice": {"id": "voice", "device": "cpu", "hold": False},
-            }
-        )
-
-    def test_a_scene_that_still_keeps_models_leaves_the_server_up(self):
-        self._pin(keep_image=True)
+    def test_writing_does_not_evict_servers_based_on_forecasts(self):
         with (
             patch.object(pipeline.image_engine.resident, "stop") as image_stop,
             patch.object(pipeline.llm, "stop") as text_stop,
+            patch.object(runtime_models, "scene_choice") as choice,
         ):
-            pipeline._use_scene_tactic()
+            for keep in (True, False):
+                choice.return_value = {"schedule": {"keep_image": keep, "keep_text": keep}}
+                with pipeline._turn("story"):
+                    self.assertEqual(runtime_models.scene_schedule()["keep_image"], keep)
+                    self.assertTrue(pipeline.blocks_delete("story"))
+                self.assertIsNone(runtime_models._pinned())
         image_stop.assert_not_called()
         text_stop.assert_not_called()
 
-    def test_writing_leaves_an_art_server_that_is_already_up(self):
-        self._pin(keep_image=False)
-        with patch.object(pipeline.image_engine.resident, "stop") as image_stop:
-            pipeline._use_scene_tactic()
-        image_stop.assert_not_called()
+    def test_failed_turn_setup_releases_the_pin_and_turn(self):
+        with (
+            patch.object(runtime_models, "scene_choice", return_value={"schedule": {}}),
+            patch.object(pipeline.residency, "set_phase", side_effect=[RuntimeError("write failed"), None]),
+            self.assertRaisesRegex(RuntimeError, "write failed"),
+            pipeline._turn("story"),
+        ):
+            self.fail("turn should not have started")
+        self.assertFalse(pipeline.turn_busy())
+        self.assertIsNone(runtime_models._pinned())
+        self.assertIsNone(pipeline._active_id)
 
 
 class SceneArrivalTests(unittest.TestCase):
@@ -50,7 +51,6 @@ class SceneArrivalTests(unittest.TestCase):
             "voice": {"id": "supertonic", "device": "cpu", "hold": False},
             "music": {"id": "ace-step-q4", "device": "gpu", "hold": True},
         }
-        ready = SimpleNamespace(id="ready", present=True)
         waiting = SimpleNamespace(id="waiting", present=False)
         tool = SimpleNamespace(id="supertonic", present=True, needs_program=True)
         catalog = {
@@ -68,7 +68,9 @@ class SceneArrivalTests(unittest.TestCase):
         with (
             patch.object(runtime_models, "_saved", return_value=saved),
             patch.object(runtime_models, "_by_id", side_effect=lambda role: catalog[role]),
-            patch.object(runtime_models, "program_missing", side_effect=lambda option: getattr(option, "needs_program", False)),
+            patch.object(
+                runtime_models, "program_missing", side_effect=lambda option: getattr(option, "needs_program", False)
+            ),
             patch.object(runtime_models, "current_schedule", side_effect=schedule),
             patch.object(runtime_models, "_write", side_effect=AssertionError("saved choice changed")),
         ):
@@ -126,7 +128,9 @@ class SceneArrivalTests(unittest.TestCase):
             patch.object(runtime_models, "_by_id", side_effect=lambda role: catalog[role]),
             patch.object(pipeline, "_writing_seconds", return_value=20.0),
             patch.object(pipeline.timings, "average", return_value=None),
-            patch.object(pipeline.timings, "clock", return_value={"step_seconds": 0, "work_seconds": 0, "load_seconds": 0}),
+            patch.object(
+                pipeline.timings, "clock", return_value={"step_seconds": 0, "work_seconds": 0, "load_seconds": 0}
+            ),
         ):
             self.assertEqual(
                 pipeline.scene_key(),
@@ -154,14 +158,12 @@ class ScenePinTests(unittest.TestCase):
             self.assertFalse(runtime_models.holds("voice"))
             seen = {}
 
-            def on_the_page_thread():
-                seen["keep"] = runtime_models.scene_schedule().get("keep_image")
-                seen["hold"] = runtime_models.holds("image")
+            def generate(name):
+                seen[name] = (runtime_models.scene_schedule().get("keep_image"), runtime_models.holds("image"))
 
-            worker = pipeline.spawn("page", on_the_page_thread)
-            worker.join()
-            self.assertTrue(seen["keep"])
-            self.assertTrue(seen["hold"])
+            media = Mock(generate=generate)
+            scene_media._run_phase(media, ["page", "narration"], Mock())
+            self.assertEqual(seen, {"page": (True, True), "narration": (True, True)})
         runtime_models.clear_scene_pin()
         with patch.object(runtime_models, "current_schedule", return_value={"keep_image": False}):
             self.assertFalse(runtime_models.scene_schedule().get("keep_image"))

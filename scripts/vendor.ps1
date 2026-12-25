@@ -1,11 +1,11 @@
 # Installs the developer Python used to build the exe.
-# Story, page, and narration tools are downloaded by NeuralComic.exe from tools.json.
+# The game downloads generation tools separately from tools.json.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 
 function Get-Asset([string]$Url, [string]$Dest) {
     $marker = "$Dest.complete"
-    if (Test-Path -LiteralPath $marker) {
+    if ((Test-Path -LiteralPath $marker) -and (Test-Path -LiteralPath $Dest)) {
         Write-Host "skip  $Dest"
         return
     }
@@ -54,15 +54,15 @@ New-Item -ItemType Directory -Force -Path (Split-Path $link) | Out-Null
 # site-packages is four levels under the game root: vendor\python\Lib\site-packages
 Set-Content -LiteralPath $link -Value "..\..\..\.." -Encoding ascii
 $python = Join-Path $pyDest "python.exe"
-$fastapi = Join-Path $pyDest "Lib\site-packages\fastapi"
-if (-not (Test-Path $fastapi)) {
+$pip = Join-Path $pyDest "Lib\site-packages\pip"
+if (-not (Test-Path $pip)) {
     $getPip = Join-Path $cache "get-pip.py"
     Get-Asset "https://bootstrap.pypa.io/get-pip.py" $getPip
     & $python $getPip
     if ($LASTEXITCODE -ne 0) { throw "get-pip failed" }
-    & $python -m pip install --upgrade -r (Join-Path $root "requirements.txt")
-    if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 }
+& $python -m pip install --disable-pip-version-check -r (Join-Path $root "requirements.txt")
+if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
 Write-Host "--- check ---"
 & $python -c "import fastapi; from neuralcomic import config; print('developer python is ready')"

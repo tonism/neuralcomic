@@ -28,7 +28,7 @@ def card_window_gb(free_bytes: int | None) -> float | None:
     """Free card memory after the reserve, in GiB. None when the card was not read."""
     if free_bytes is None:
         return None
-    return max(0.0, (int(free_bytes) - _RESERVE_BYTES) / (1024 ** 3))
+    return max(0.0, (int(free_bytes) - _RESERVE_BYTES) / (1024**3))
 
 
 def _free_vram_bytes() -> int | None:

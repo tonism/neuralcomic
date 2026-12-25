@@ -9,6 +9,8 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from lab.run_chain import WORLDS, install_line, play
 from lab.show_chain import report
 

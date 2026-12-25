@@ -29,15 +29,19 @@ class DirectorTests(unittest.TestCase):
         messages = opening_messages("a stone lighthouse", styles)
         reminded = with_remind(messages, "a stone lighthouse")
         self.assertEqual(messages[1]["content"], opening_messages("a stone lighthouse", styles)[1]["content"])
-        self.assertTrue(reminded[1]["content"].endswith(
-            "The place is a stone lighthouse. prose starts with You. Do not say the protagonist or the player."
-        ))
+        self.assertTrue(
+            reminded[1]["content"].endswith(
+                "The place is a stone lighthouse. prose starts with You. Do not say the protagonist or the player."
+            )
+        )
         styled = with_remind(messages, "a stone lighthouse", "short sentences, no jokes")
-        self.assertTrue(styled[1]["content"].endswith(
-            "The place is a stone lighthouse. prose starts with You. "
-            "Do not say the protagonist or the player. "
-            "Write prose, choices, and state phrases in this style: short sentences, no jokes."
-        ))
+        self.assertTrue(
+            styled[1]["content"].endswith(
+                "The place is a stone lighthouse. prose starts with You. "
+                "Do not say the protagonist or the player. "
+                "Write prose, choices, and state phrases in this style: short sentences, no jokes."
+            )
+        )
         self.assertNotIn("The place is", messages[1]["content"])
 
     def test_a_shorter_line_replaces_the_shared_sentence_in_the_system_prompt(self):
@@ -102,8 +106,9 @@ class DirectorTests(unittest.TestCase):
         self.assertEqual(themes["maxItems"], 3)
         self.assertGreaterEqual(item["theme"]["minLength"], 8)
         self.assertNotIn("visual_style", item)
+
     def test_strip_thinking(self):
-        raw = "<think>plan the scene</think>\n{\"prose\":\"ok\"}"
+        raw = '<think>plan the scene</think>\n{"prose":"ok"}'
         self.assertEqual(strip_thinking(raw), '{"prose":"ok"}')
 
     def test_a_quote_that_swallows_the_rest_of_the_object_is_cut_out(self):
@@ -125,7 +130,7 @@ class DirectorTests(unittest.TestCase):
         self.assertIn("wet wood", scene["panels"][0]["image_prompt"])
 
     def test_extract_json_from_fenced_reply(self):
-        raw = "```json\n{\"prose\": \"A door.\", \"panels\": [], \"choices\": []}\n```"
+        raw = '```json\n{"prose": "A door.", "panels": [], "choices": []}\n```'
         self.assertEqual(extract_json(raw)["prose"], "A door.")
 
     def test_extract_json_repairs_a_trailing_comma_and_a_cut_off_reply(self):
@@ -608,11 +613,15 @@ class DirectorTests(unittest.TestCase):
             "choices": ["Ask again", "Stand up", "Look at the door"],
             "ended": False,
         }
-        held = parse_scene({**base, "music": "hold", "cue": "harder", "music_theme": "drums and a shout"}, allow_end=True)
+        held = parse_scene(
+            {**base, "music": "hold", "cue": "harder", "music_theme": "drums and a shout"}, allow_end=True
+        )
         self.assertEqual(held["music"], "hold")
         self.assertEqual(held["cue"], "")
         self.assertEqual(held["music_theme"], "")
-        leaned = parse_scene({**base, "music": "lean", "cue": "sparser, almost still", "music_theme": "drums"}, allow_end=True)
+        leaned = parse_scene(
+            {**base, "music": "lean", "cue": "sparser, almost still", "music_theme": "drums"}, allow_end=True
+        )
         self.assertEqual(leaned["music"], "lean")
         self.assertEqual(leaned["cue"], "sparser, almost still")
         self.assertEqual(leaned["music_theme"], "")

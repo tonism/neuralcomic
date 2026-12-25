@@ -10,13 +10,10 @@ Python, in its own process, so the window never loads it.
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 import subprocess
 import sys
-import time
-import wave
 from pathlib import Path
 
 from neuralcomic import config, runtime_models, timings
@@ -37,8 +34,6 @@ def audio_ready(path: Path) -> bool:
         return False
 
 
-log = logging.getLogger("neuralcomic.speech")
-
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")
 
 
@@ -50,49 +45,38 @@ def narration_chunks(text: str) -> list[str]:
     return parts or [cleaned]
 
 
-def _speak(text: str, output: Path, exe: Path, kokoro: Path, lexicon_arg: str) -> None:
-    if output.exists():
-        output.unlink()
-    args = [
-        str(exe),
-        f"--kokoro-model={kokoro / 'model.int8.onnx'}",
-        f"--kokoro-voices={kokoro / 'voices.bin'}",
-        f"--kokoro-tokens={kokoro / 'tokens.txt'}",
-        "--num-threads=4",
-        f"--sid={config.NARRATOR_SID}",
-        f"--kokoro-length-scale={config.NARRATOR_LENGTH_SCALE}",
-        f"--output-filename={output}",
-        text.strip(),
-    ]
-    if lexicon_arg:
-        args.insert(-1, f"--kokoro-lexicon={lexicon_arg}")
+def _record_voice(
+    choice,
+    args: list[str],
+    partial: Path,
+    output: Path,
+    *,
+    timeout: int,
+    cwd: Path,
+    device: str | None = None,
+) -> None:
+    """Publish only a completed take. Python voices also report when weights load."""
+    watch = timings.ReadyWatch("weights ready")
+    options = {}
+    if device is not None:
+        options["on_output"] = watch.on_output
+        if device == "cpu":
+            options["env"] = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
     try:
-        completed = proc.run(args, timeout=120, cwd=str(exe.parent))
+        completed = proc.run(args, timeout=timeout, cwd=str(cwd), **options)
     except subprocess.TimeoutExpired as exc:
-        output.unlink(missing_ok=True)
         raise RuntimeError("narration took too long") from exc
-    if proc.cancelled() or completed.returncode != 0 or not audio_ready(output):
-        tail = (completed.stderr or completed.stdout or "")[-1500:]
-        output.unlink(missing_ok=True)
-        if proc.cancelled():
-            raise RuntimeError("cancelled")
-        raise RuntimeError(f"narration failed:\n{tail}")
-
-
-def _join(parts: list[Path], output: Path, pause_ms: int) -> None:
-    with wave.open(str(parts[0]), "rb") as first:
-        params = first.getparams()
-        gap_frames = int(first.getframerate() * pause_ms / 1000)
-        gap = b"\x00" * gap_frames * first.getnchannels() * first.getsampwidth()
-    if output.exists():
-        output.unlink()
-    with wave.open(str(output), "wb") as dest:
-        dest.setparams(params)
-        for index, part in enumerate(parts):
-            with wave.open(str(part), "rb") as source:
-                if index:
-                    dest.writeframes(gap)
-                dest.writeframes(source.readframes(source.getnframes()))
+    if proc.cancelled():
+        raise RuntimeError("cancelled")
+    if proc.catchup_dropped():
+        raise proc.CatchupDropped("dropped")
+    if completed.returncode != 0 or not audio_ready(partial):
+        detail = completed.stderr or completed.stdout or ""
+        if choice.engine == "espeak":
+            raise RuntimeError(detail[-800:].strip() or "eSpeak wrote no audio")
+        raise RuntimeError(f"narration failed:\n{detail[-1500:]}")
+    partial.replace(output)
+    watch.finish("voice", choice.id, device or "cpu")
 
 
 def chatterbox_torch_device(device: str) -> str:
@@ -163,10 +147,9 @@ def _synthesize_vox(
     text_file = output.with_name(output.name + ".txt")
     transcript_file = output.with_name(output.name + ".sample.txt")
     partial = output.with_name(output.name + ".part.wav")
-    text_file.write_text(text, encoding="utf-8")
-    partial.unlink(missing_ok=True)
-    watch = timings.ReadyWatch("weights ready")
     try:
+        partial.unlink(missing_ok=True)
+        text_file.write_text(text, encoding="utf-8")
         args = [
             str(python),
             str(script),
@@ -186,27 +169,7 @@ def _synthesize_vox(
             if sample_text.strip():
                 transcript_file.write_text(sample_text, encoding="utf-8")
                 args.extend(["--prompt-text", str(transcript_file)])
-        try:
-            voice_env = None
-            if device == "cpu":
-                voice_env = dict(os.environ)
-                voice_env["CUDA_VISIBLE_DEVICES"] = ""
-            completed = proc.run(
-                args,
-                timeout=600,
-                cwd=str(python.parent),
-                env=voice_env,
-                on_output=watch.on_output,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("narration took too long") from exc
-        if proc.cancelled() or completed.returncode != 0 or not audio_ready(partial):
-            tail = (completed.stderr or completed.stdout or "")[-1500:]
-            if proc.cancelled():
-                raise RuntimeError("cancelled")
-            raise RuntimeError(f"narration failed:\n{tail}")
-        partial.replace(output)
-        watch.finish("voice", choice.id, device)
+        _record_voice(choice, args, partial, output, timeout=600, cwd=python.parent, device=device)
     finally:
         text_file.unlink(missing_ok=True)
         transcript_file.unlink(missing_ok=True)
@@ -225,10 +188,9 @@ def _synthesize_chatterbox(text: str, output: Path, device: str) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     text_file = output.with_name(output.name + ".txt")
     partial = output.with_name(output.name + ".part.wav")
-    text_file.write_text(text, encoding="utf-8")
-    partial.unlink(missing_ok=True)
-    watch = timings.ReadyWatch("weights ready")
     try:
+        partial.unlink(missing_ok=True)
+        text_file.write_text(text, encoding="utf-8")
         prompt = narrator_prompt()
         if not prompt.is_file():
             raise RuntimeError("the Chatterbox voice sample is not installed")
@@ -242,27 +204,7 @@ def _synthesize_chatterbox(text: str, output: Path, device: str) -> None:
             config.NARRATOR_PAUSE_MS,
             prompt,
         )
-        try:
-            voice_env = None
-            if device == "cpu":
-                voice_env = dict(os.environ)
-                voice_env["CUDA_VISIBLE_DEVICES"] = ""
-            completed = proc.run(
-                args,
-                timeout=600,
-                cwd=str(python.parent),
-                env=voice_env,
-                on_output=watch.on_output,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("narration took too long") from exc
-        if proc.cancelled() or completed.returncode != 0 or not audio_ready(partial):
-            tail = (completed.stderr or completed.stdout or "")[-1500:]
-            if proc.cancelled():
-                raise RuntimeError("cancelled")
-            raise RuntimeError(f"narration failed:\n{tail}")
-        partial.replace(output)
-        watch.finish("voice", choice.id, device)
+        _record_voice(choice, args, partial, output, timeout=600, cwd=python.parent, device=device)
     finally:
         text_file.unlink(missing_ok=True)
         partial.unlink(missing_ok=True)
@@ -270,16 +212,20 @@ def _synthesize_chatterbox(text: str, output: Path, device: str) -> None:
 
 _PLAIN_PS = r"""
 param([string]$TextFile, [string]$Wave, [string]$Voice)
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Speech
 $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$match = @($synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Name -eq $Voice })
-if (-not $match) { throw "Windows voice is not installed: $Voice" }
-$synth.SelectVoice($Voice)
-$synth.Rate = 0
-$synth.SetOutputToWaveFile($Wave)
-$spoken = Get-Content -Raw -Encoding UTF8 $TextFile
-$synth.Speak($spoken)
-$synth.Dispose()
+try {
+    $match = @($synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Name -eq $Voice })
+    if (-not $match) { throw "Windows voice is not installed: $Voice" }
+    $synth.SelectVoice($Voice)
+    $synth.Rate = 0
+    $synth.SetOutputToWaveFile($Wave)
+    $spoken = Get-Content -Raw -Encoding UTF8 $TextFile
+    $synth.Speak($spoken)
+} finally {
+    $synth.Dispose()
+}
 """
 
 
@@ -292,11 +238,10 @@ def _synthesize_plain(text: str, output: Path) -> None:
     text_file = output.with_name(output.name + ".txt")
     script = output.with_name(output.name + ".ps1")
     partial = output.with_name(output.name + ".part.wav")
-    text_file.write_text(text, encoding="utf-8")
-    script.write_text(_PLAIN_PS, encoding="utf-8")
-    partial.unlink(missing_ok=True)
-    started = time.monotonic()
     try:
+        partial.unlink(missing_ok=True)
+        text_file.write_text(text, encoding="utf-8")
+        script.write_text(_PLAIN_PS, encoding="utf-8")
         args = [
             str(powershell),
             "-NoProfile",
@@ -312,17 +257,7 @@ def _synthesize_plain(text: str, output: Path) -> None:
             "-Voice",
             choice.name,
         ]
-        try:
-            completed = proc.run(args, timeout=90, cwd=str(output.parent))
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("narration took too long") from exc
-        if proc.cancelled() or completed.returncode != 0 or not audio_ready(partial):
-            tail = (completed.stderr or completed.stdout or "")[-1500:]
-            if proc.cancelled():
-                raise RuntimeError("cancelled")
-            raise RuntimeError(f"narration failed:\n{tail}")
-        partial.replace(output)
-        timings.remember_load("voice", choice.id, "cpu", time.monotonic() - started)
+        _record_voice(choice, args, partial, output, timeout=90, cwd=output.parent)
     finally:
         text_file.unlink(missing_ok=True)
         script.unlink(missing_ok=True)
@@ -358,19 +293,8 @@ def _synthesize_supertonic(text: str, output: Path) -> None:
         f"--output-filename={partial}",
         spoken,
     ]
-    started = time.monotonic()
     try:
-        try:
-            completed = proc.run(args, timeout=180, cwd=str(exe.parent))
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("narration took too long") from exc
-        if proc.cancelled() or completed.returncode != 0 or not audio_ready(partial):
-            tail = (completed.stderr or completed.stdout or "")[-1500:]
-            if proc.cancelled():
-                raise RuntimeError("cancelled")
-            raise RuntimeError(f"narration failed:\n{tail}")
-        partial.replace(output)
-        timings.remember_load("voice", choice.id, "cpu", time.monotonic() - started)
+        _record_voice(choice, args, partial, output, timeout=180, cwd=exe.parent)
     finally:
         partial.unlink(missing_ok=True)
 
@@ -382,10 +306,9 @@ def _synthesize_espeak(text: str, output: Path) -> None:
     exe = None if folder is None else folder / "espeak-ng.exe"
     if folder is None or exe is None or not exe.is_file():
         raise RuntimeError("eSpeak NG is not installed.")
+    output.parent.mkdir(parents=True, exist_ok=True)
     text_file = output.with_name(output.name + ".txt")
     partial = output.with_name(output.name + ".part.wav")
-    text_file.write_text(text, encoding="utf-8")
-    partial.unlink(missing_ok=True)
     args = [
         str(exe),
         "-v",
@@ -397,19 +320,10 @@ def _synthesize_espeak(text: str, output: Path) -> None:
         "-w",
         str(partial.resolve()),
     ]
-    started = time.monotonic()
     try:
-        try:
-            completed = proc.run(args, timeout=60, cwd=str(folder))
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("narration took too long") from exc
-        if proc.cancelled() or completed.returncode != 0 or not audio_ready(partial):
-            tail = (completed.stderr or completed.stdout or "")[-800:]
-            if proc.cancelled():
-                raise RuntimeError("cancelled")
-            raise RuntimeError(tail.strip() or "eSpeak wrote no audio")
-        partial.replace(output)
-        timings.remember_load("voice", choice.id, "cpu", time.monotonic() - started)
+        partial.unlink(missing_ok=True)
+        text_file.write_text(text, encoding="utf-8")
+        _record_voice(choice, args, partial, output, timeout=60, cwd=folder)
     finally:
         text_file.unlink(missing_ok=True)
         partial.unlink(missing_ok=True)
@@ -441,7 +355,6 @@ def synthesize(
         return
     with residency.using("voice"):
         _speak(choice, text, output, style, sample, sample_text)
-        return
 
 
 def _speak(

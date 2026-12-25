@@ -1,9 +1,4 @@
-"""Paths and knobs for the bundled, offline stack.
-
-Text:    llama.cpp + Qwen4-35B-A3B (GSQ IQ2_S, draft head, n-gram table on disk, Apache-2.0)
-Images:  stable-diffusion.cpp. Steps and guidance come from models.json. An image model that omits them uses 4 steps and guidance 1. reuse false ignores a previous page and draws a new one.
-Voice:   eSpeak NG is the instant voice (en-us+m7). sherpa-onnx + Supertonic 3, speaker M5, is the fast neural voice (OpenRAIL-M weights).
-"""
+"""Game paths, shipped defaults and validation for player-editable settings."""
 
 from __future__ import annotations
 
@@ -12,10 +7,10 @@ import logging
 import os
 import subprocess
 import sys
-import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from neuralcomic.json_store import write_json
 from neuralcomic.models import ModelLibrary
 
 
@@ -378,7 +373,7 @@ def bring_llama_forward(path: Path) -> None:
     if max(item for item in have if item is not None) >= max(item for item in need if item is not None):
         return
     data["llama"] = list(shipped)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    write_json(path, data, indent=2)
 
 
 def _http_url(value: object) -> bool:
@@ -404,7 +399,7 @@ def load_tools(path: Path | None = None) -> dict:
         raise ValueError("tools.json is missing and there is no built-in copy")
     try:
         data = json.loads(dest.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise ValueError(f"tools.json could not be read ({exc})") from exc
     if not isinstance(data, dict):
         raise ValueError("tools.json is not an object")
@@ -489,7 +484,7 @@ def _story_data(path: Path) -> dict | None:
         return {}
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         logging.getLogger("neuralcomic").warning("story.json could not be read (%s); using the built-in knobs", exc)
         return None
     if not isinstance(loaded, dict):
@@ -511,8 +506,7 @@ def ensure_story_file(path: Path | None = None) -> None:
     for key, value in loaded.items():
         if key not in ordered:
             ordered[key] = value
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(ordered, indent=2) + "\n", encoding="utf-8")
+    write_json(dest, ordered, indent=2)
     logging.getLogger("neuralcomic").info("wrote %s", dest)
 
 
@@ -571,20 +565,6 @@ def ensure_folder_files() -> None:
         write_if_missing(dest, source)
 
 
-def start_model_fetch(on_ready=None) -> None:
-    """Models are downloaded from the menu. This only opens the way for themes."""
-    if on_ready is None:
-        return
-
-    def run() -> None:
-        try:
-            on_ready()
-        except Exception:
-            logging.getLogger("neuralcomic.models").exception("startup step failed")
-
-    threading.Thread(target=run, name="neuralcomic-ready", daemon=True).start()
-
-
 def model_fetch_status() -> dict:
     return library.status()
 
@@ -597,27 +577,23 @@ def missing_assets() -> list[str]:
     from neuralcomic import runtime_models
 
     missing = []
+    selected = {}
     for role, title in (("text", "story model"), ("image", "art model"), ("voice", "voice"), ("music", "music")):
         try:
             option = runtime_models.active(role)
         except KeyError:
             missing.append(title)
             continue
+        selected[role] = option
         if not option.present:
             missing.append(f"{title} ({option.name})")
         elif runtime_models.program_missing(option):
-            missing.append("Chatterbox voice tool" if option.engine == "chatterbox" else "music program")
+            missing.append(f"{option.name} voice tool" if role == "voice" else "music program")
     checks = [
         ("llama-server.exe", llama_exe(), MIN_BYTES["llama_exe"]),
     ]
-    try:
-        voice = runtime_models.active("voice")
-    except KeyError:
-        voice = None
-    try:
-        image = runtime_models.active("image")
-    except KeyError:
-        image = None
+    voice = selected.get("voice")
+    image = selected.get("image")
     if image is not None and image.engine != "none":
         checks.append(("sd-cli.exe", sd_exe(), MIN_BYTES["sd_exe"]))
     if voice is not None and voice.engine == "espeak":
@@ -625,7 +601,13 @@ def missing_assets() -> list[str]:
         checks.append(("eSpeak NG", folder / "espeak-ng.exe", 10_000))
         checks.append(("eSpeak NG data", folder / "espeak-ng-data" / "phontab", 1_000))
     if voice is not None and voice.engine == "supertonic":
-        checks.append(("narration model (Supertonic)", (supertonic_dir() or Path()) / "text_encoder.int8.onnx", MIN_BYTES["tts_model"]))
+        checks.append(
+            (
+                "narration model (Supertonic)",
+                (supertonic_dir() or Path()) / "text_encoder.int8.onnx",
+                MIN_BYTES["tts_model"],
+            )
+        )
         checks.append(("sherpa-onnx-offline-tts.exe", tts_exe(), MIN_BYTES["tts_exe"]))
     for label, path, minimum in checks:
         if not _big_enough(path, minimum):
@@ -645,11 +627,12 @@ def configure_logging() -> None:
     root.setLevel(logging.INFO)
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     root.handlers.clear()
-    stream = logging.StreamHandler()
-    stream.setFormatter(formatter)
+    if sys.stderr is not None:
+        stream = logging.StreamHandler()
+        stream.setFormatter(formatter)
+        root.addHandler(stream)
     file = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
     file.setFormatter(formatter)
-    root.addHandler(stream)
     root.addHandler(file)
 
 

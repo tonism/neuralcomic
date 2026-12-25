@@ -7,10 +7,16 @@ Long-running tools are registered so quit and abort can stop them.
 
 from __future__ import annotations
 
+import logging
 import os
+import socket
 import subprocess
 import threading
+from pathlib import Path
 from typing import Any
+
+log = logging.getLogger("neuralcomic.proc")
+
 
 class CatchupDropped(RuntimeError):
     """The player moved on. This page, narration, or loop can stop."""
@@ -21,6 +27,7 @@ _live: dict[int, subprocess.Popen] = {}
 _cancel = threading.Event()
 _closing = threading.Event()
 _drop_catchup = threading.Event()
+_phase_abort = threading.Event()
 _survive: set[int] = set()
 
 
@@ -36,8 +43,30 @@ def hidden_kwargs() -> dict[str, Any]:
     }
 
 
+def _child_kwargs() -> dict[str, Any]:
+    kwargs = hidden_kwargs()
+    if os.name == "nt":
+        kwargs["creationflags"] |= subprocess.CREATE_NEW_PROCESS_GROUP
+    return kwargs
+
+
 def cancelled() -> bool:
     return _cancel.is_set()
+
+
+def phase_aborted() -> bool:
+    """True after one scene-media worker has already failed."""
+    return _phase_abort.is_set()
+
+
+def request_phase_abort() -> None:
+    """Stop the rest of this scene's media. The failed job reports the error."""
+    _phase_abort.set()
+    stop_children()
+
+
+def clear_phase_abort() -> None:
+    _phase_abort.clear()
 
 
 def closing() -> bool:
@@ -55,15 +84,22 @@ def request_close() -> None:
     request_cancel()
 
 
-def register(proc: subprocess.Popen) -> None:
+def register(proc: subprocess.Popen, *, survive_catchup: bool = False) -> None:
     if proc.pid:
         with _lock:
             _live[proc.pid] = proc
+            if survive_catchup:
+                _survive.add(proc.pid)
+            else:
+                _survive.discard(proc.pid)
 
 
-def forget(pid: int) -> None:
+def forget(pid: int, *, child: subprocess.Popen | None = None) -> None:
     with _lock:
+        if child is not None and _live.get(pid) is not child:
+            return
         _live.pop(pid, None)
+        _survive.discard(pid)
 
 
 def kill_tree(pid: int) -> None:
@@ -73,20 +109,40 @@ def kill_tree(pid: int) -> None:
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(pid)],
             capture_output=True,
+            timeout=5,
             check=False,
             **hidden_kwargs(),
         )
         return
-    subprocess.run(["kill", "-9", str(pid)], capture_output=True, check=False)
+    subprocess.run(["kill", "-9", str(pid)], capture_output=True, timeout=5, check=False)
+
+
+def stop_process(child: subprocess.Popen | None) -> bool:
+    """Reap our child, even if it already exited. Never infer ownership from a port."""
+    if child is None:
+        return False
+    running = child.poll() is None
+    if running:
+        try:
+            kill_tree(child.pid)
+            child.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                child.kill()
+                child.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                # Keep it registered so a later shutdown can try again.
+                log.warning("could not stop child %s", child.pid, exc_info=True)
+                return False
+    forget(child.pid, child=child)
+    return running
 
 
 def stop_children() -> None:
     with _lock:
         procs = list(_live.values())
-        _live.clear()
     for proc in procs:
-        if proc.poll() is None:
-            kill_tree(proc.pid)
+        stop_process(proc)
 
 
 def request_cancel() -> None:
@@ -115,11 +171,46 @@ def stop_except(keep: set[int]) -> None:
     with _lock:
         spared = set(keep) | set(_survive)
         doomed = [proc for pid, proc in _live.items() if pid not in spared]
-        for proc in doomed:
-            _live.pop(proc.pid, None)
     for proc in doomed:
-        if proc.poll() is None:
-            kill_tree(proc.pid)
+        stop_process(proc)
+
+
+def require_free_port(host: str, port: int) -> None:
+    """An existing server may belong to another game, even if it has the same name."""
+    with socket.socket() as probe:
+        probe.settimeout(0.25)
+        if probe.connect_ex((host, port)) == 0:
+            raise RuntimeError(f"port {port} is in use by another program. Close it and try again.")
+
+
+def _check_launch(survive_catchup: bool) -> None:
+    if closing() or cancelled() or phase_aborted():
+        raise RuntimeError("cancelled")
+    if not survive_catchup and catchup_dropped():
+        raise CatchupDropped("dropped")
+
+
+def launch_server(exe: Path, args: list[str], log_path: Path) -> subprocess.Popen:
+    """Launch a resident model. Dropping a scene leaves idle servers up."""
+    _check_launch(survive_catchup=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if log_path.is_file() and log_path.stat().st_size > 2_000_000:
+        log_path.replace(log_path.with_suffix(".log.1"))
+    log.info("starting %s", exe.stem)
+    with log_path.open("a", encoding="utf-8") as handle:
+        child = subprocess.Popen(
+            args,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            cwd=str(exe.parent),
+            **_child_kwargs(),
+        )
+    register(child, survive_catchup=True)
+    if closing() or cancelled():
+        stop_process(child)
+        raise RuntimeError("cancelled")
+    return child
 
 
 def run(
@@ -136,17 +227,7 @@ def run(
     on_output, when set, is called with each line as it arrives. That is how
     a load can be split from the work that follows.
     """
-    if closing() or cancelled():
-        raise RuntimeError("cancelled")
-    windows: dict[str, Any] = {}
-    if os.name == "nt":
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = subprocess.SW_HIDE
-        windows = {
-            "creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
-            "startupinfo": startupinfo,
-        }
+    _check_launch(survive_catchup)
     proc = subprocess.Popen(
         args,
         stdout=subprocess.PIPE,
@@ -157,25 +238,15 @@ def run(
         text=True,
         encoding="utf-8",
         errors="replace",
-        **windows,
+        **_child_kwargs(),
     )
-    register(proc)
-    if survive_catchup and proc.pid:
-        with _lock:
-            _survive.add(proc.pid)
-    if closing() or cancelled():
-        kill_tree(proc.pid)
-        forget(proc.pid)
-        raise RuntimeError("cancelled")
+    register(proc, survive_catchup=survive_catchup)
+    readers = []
     try:
+        _check_launch(survive_catchup)
         if on_output is None:
-            try:
-                stdout, stderr = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                kill_tree(proc.pid)
-                stdout, stderr = proc.communicate()
-                raise
-            return subprocess.CompletedProcess(args, proc.returncode or 0, stdout, stderr)
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
 
@@ -186,33 +257,28 @@ def run(
                     try:
                         on_output(line)
                     except Exception:
-                        pass
+                        # Keep draining the pipe; a failed progress callback must
+                        # not block the child on its next write.
+                        log.debug("Tool output callback failed", exc_info=True)
             finally:
                 pipe.close()
 
-        readers = [
-            threading.Thread(target=_read, args=(proc.stdout, stdout_parts), daemon=True),
-            threading.Thread(target=_read, args=(proc.stderr, stderr_parts), daemon=True),
-        ]
-        for reader in readers:
+        for pipe, parts in ((proc.stdout, stdout_parts), (proc.stderr, stderr_parts)):
+            reader = threading.Thread(target=_read, args=(pipe, parts), daemon=True)
             reader.start()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            kill_tree(proc.pid)
-            proc.wait()
-            for reader in readers:
-                reader.join(timeout=2)
-            raise
+            readers.append(reader)
+        proc.wait(timeout=timeout)
+    finally:
+        stop_process(proc)
         for reader in readers:
             reader.join(timeout=2)
-        return subprocess.CompletedProcess(
-            args,
-            proc.returncode or 0,
-            "".join(stdout_parts),
-            "".join(stderr_parts),
-        )
-    finally:
-        with _lock:
-            _survive.discard(proc.pid)
-            _live.pop(proc.pid, None)
+        # A cancellation or a failed thread start can leave one or both
+        # pipes without a reader to close them.
+        for pipe in (proc.stdout, proc.stderr)[len(readers) :]:
+            pipe.close()
+    return subprocess.CompletedProcess(
+        args,
+        proc.returncode,
+        "".join(stdout_parts),
+        "".join(stderr_parts),
+    )

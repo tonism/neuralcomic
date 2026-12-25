@@ -108,6 +108,7 @@ def _discard_partials(partial: Path) -> None:
     partial.unlink(missing_ok=True)
     Path(str(partial) + ".png").unlink(missing_ok=True)
 
+
 _NEED_MB = re.compile(r"need\s+([0-9]+(?:\.[0-9]+)?)\s*MB", re.IGNORECASE)
 _HAVE_MB = re.compile(r"available\s+([0-9]+(?:\.[0-9]+)?)\s*MB", re.IGNORECASE)
 
@@ -173,12 +174,11 @@ def image_failure(text: str) -> str:
 
 log = logging.getLogger("neuralcomic.image")
 
-_HELP: dict[str, str] = {}
-_SERVER_NAMES = {"sd-server.exe", "sd-server"}
+_HELP: dict[Path, str] = {}
 
 
 def _help_text(exe: Path) -> str:
-    cached = _HELP.get(exe.name)
+    cached = _HELP.get(exe)
     if cached is not None:
         return cached
     completed = subprocess.run(
@@ -190,7 +190,7 @@ def _help_text(exe: Path) -> str:
         **hidden_kwargs(),
     )
     text = (completed.stdout or "") + (completed.stderr or "")
-    _HELP[exe.name] = text
+    _HELP[exe] = text
     return text
 
 
@@ -340,69 +340,78 @@ def _draw_panel(
         return resident.draw(choice, device, prompt, output, seed, reference=reference)
     from neuralcomic import residency
 
-    resident.stop()
-    residency.acquire("image", already_up=False)
-    exe = choice.exe if choice.exe is not None and choice.exe.is_file() else config.sd_exe()
-    if exe is None:
-        raise RuntimeError("the bundled image generator is not installed")
-    partial = partial_image_path(output)
-    _discard_partials(partial)
-    help_text = _help_text(exe)
-    args = [
-        str(exe),
-        *_model_args(choice),
-        "-p",
-        prompt,
-        "--cfg-scale",
-        str(_cfg(choice)),
-        "--steps",
-        str(choice.steps),
-        "--sampling-method",
-        _sampling_method(choice),
-        *list(getattr(choice, "flags", ()) or ()),
-        "-W",
-        str(runtime_models.page_size()[0]),
-        "-H",
-        str(runtime_models.page_size()[1]),
-        "-o",
-        str(partial),
-    ]
-    if _has(help_text, "--seed"):
-        args.extend(["--seed", str(seed)])
-    else:
-        args.extend(["-s", str(seed)])
-    args.extend(_device_args(help_text, device, _free_vram_mib() if device == "hybrid" else None, vae=_encoder_kind(choice) != "t5"))
-    if reference is not None and reference.is_file():
-        if re.search(r"(?m)^\s*-r[,\s]", help_text):
-            args.extend(["-r", str(reference)])
-        elif _has(help_text, "--ref-image"):
-            args.extend(["--ref-image", str(reference)])
-
-    log.info("drawing %s", output.name)
-    watch = timings.ReadyWatch("loading tensors completed")
+    residency.mark_booting("image", True)
     try:
-        completed = proc.run(args, timeout=600, cwd=str(exe.parent), on_output=watch.on_output)
-    except subprocess.TimeoutExpired as exc:
+        resident.stop()
+        residency.acquire("image", already_up=False)
+        exe = choice.exe if choice.exe is not None and choice.exe.is_file() else config.sd_exe()
+        if exe is None:
+            raise RuntimeError("the bundled image generator is not installed")
+        partial = partial_image_path(output)
         _discard_partials(partial)
-        raise RuntimeError("The page took too long to draw.") from exc
-    written = partial if image_ready(partial) else Path(str(partial) + ".png")
-    if proc.catchup_dropped() or proc.cancelled() or completed.returncode != 0 or not image_ready(written):
-        output_text = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
-        tail = output_text[-4000:]
+        help_text = _help_text(exe)
+        args = [
+            str(exe),
+            *_model_args(choice),
+            "-p",
+            prompt,
+            "--cfg-scale",
+            str(_cfg(choice)),
+            "--steps",
+            str(choice.steps),
+            "--sampling-method",
+            _sampling_method(choice),
+            *list(getattr(choice, "flags", ()) or ()),
+            "-W",
+            str(runtime_models.page_size()[0]),
+            "-H",
+            str(runtime_models.page_size()[1]),
+            "-o",
+            str(partial),
+        ]
+        if _has(help_text, "--seed"):
+            args.extend(["--seed", str(seed)])
+        else:
+            args.extend(["-s", str(seed)])
+        args.extend(
+            _device_args(
+                help_text, device, _free_vram_mib() if device == "hybrid" else None, vae=_encoder_kind(choice) != "t5"
+            )
+        )
+        if reference is not None and reference.is_file():
+            if re.search(r"(?m)^\s*-r[,\s]", help_text):
+                args.extend(["-r", str(reference)])
+            elif _has(help_text, "--ref-image"):
+                args.extend(["--ref-image", str(reference)])
+
+        log.info("drawing %s", output.name)
+        watch = timings.ReadyWatch("loading tensors completed")
+        try:
+            with residency.using("image"):
+                completed = proc.run(args, timeout=600, cwd=str(exe.parent), on_output=watch.on_output)
+        except subprocess.TimeoutExpired as exc:
+            _discard_partials(partial)
+            raise RuntimeError("The page took too long to draw.") from exc
+        written = partial if image_ready(partial) else Path(str(partial) + ".png")
+        if proc.catchup_dropped() or proc.cancelled() or completed.returncode != 0 or not image_ready(written):
+            output_text = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
+            tail = output_text[-4000:]
+            _discard_partials(partial)
+            if proc.catchup_dropped():
+                raise proc.CatchupDropped("dropped")
+            if proc.cancelled():
+                raise RuntimeError("cancelled")
+            reason = image_failure(output_text)
+            log.error("image generation failed\n%s", tail)
+            raise RuntimeError(reason)
+        if written != output:
+            written.replace(output)
         _discard_partials(partial)
-        if proc.catchup_dropped():
-            raise proc.CatchupDropped("dropped")
-        if proc.cancelled():
-            raise RuntimeError("cancelled")
-        reason = image_failure(output_text)
-        log.error("image generation failed\n%s", tail)
-        raise RuntimeError(reason)
-    if written != output:
-        written.replace(output)
-    _discard_partials(partial)
-    _keep_page(output)
-    watch.finish("image", choice.id, device)
-    return seed
+        _keep_page(output)
+        watch.finish("image", choice.id, device)
+        return seed
+    finally:
+        residency.mark_booting("image", False)
 
 
 def generation_body(
@@ -529,13 +538,14 @@ class Resident:
                 payload = self._post(body)
             except RuntimeError:
                 if self._proc is None or self._proc.poll() is not None:
-                    self._key = None
-                    self._proc = None
+                    self._stop_locked()
                 raise
             raw = _png_bytes(payload)
             partial.write_bytes(raw)
-        if proc.cancelled() or not image_ready(partial):
+        if proc.catchup_dropped() or proc.cancelled() or not image_ready(partial):
             _discard_partials(partial)
+            if proc.catchup_dropped():
+                raise proc.CatchupDropped("dropped")
             if proc.cancelled():
                 raise RuntimeError("cancelled")
             raise RuntimeError("The page could not be drawn.")
@@ -569,11 +579,15 @@ class Resident:
             _wait_for_card()
         residency.mark_booting("image", True)
         try:
-            return self._boot_locked(choice, device, key)
+            elapsed = self._boot_locked(choice, device, key)
+        except Exception:
+            self._stop_locked()
+            raise
         finally:
             residency.mark_booting("image", False)
-            if self._proc is not None and self._proc.pid:
-                residency.note_commit("image", int(self._proc.pid))
+        if self._proc is not None and self._proc.pid:
+            residency.note_commit("image", int(self._proc.pid))
+        return elapsed
 
     def _boot_locked(self, choice, device: str, key: tuple) -> float:
         exe = config.sd_server_exe()
@@ -600,7 +614,7 @@ class Resident:
             str(config.SD_PORT),
         ]
         args.extend(_device_args(help_text, device, free, vae=_encoder_kind(choice) != "t5"))
-        self._clear_port()
+        proc.require_free_port(config.SD_HOST, config.SD_PORT)
         started = time.monotonic()
         self._launch(exe, args)
         self._wait_until_ready()
@@ -613,7 +627,12 @@ class Resident:
 
         def send() -> None:
             try:
-                response = httpx.post(self._url("/v1/images/generations"), json=body, timeout=600)
+                response = httpx.post(
+                    self._url("/v1/images/generations"),
+                    json=body,
+                    timeout=600,
+                    trust_env=False,
+                )
                 holder["response"] = response
             except Exception as exc:
                 holder["error"] = exc
@@ -656,22 +675,19 @@ class Resident:
             from neuralcomic import residency
 
             if residency.drop_requested("image"):
-                self._stop_locked()
                 raise residency.Dropped()
-            if proc.cancelled():
-                self._stop_locked()
+            if proc.closing() or proc.cancelled():
                 raise RuntimeError("cancelled")
             if self._proc is not None and self._proc.poll() is not None:
                 raise RuntimeError(self._failure())
             if self._ready():
                 return
             time.sleep(0.4)
-        self._stop_locked()
         raise RuntimeError("The page took too long to draw.")
 
     def _ready(self) -> bool:
         try:
-            response = httpx.get(self._url("/v1/models"), timeout=2)
+            response = httpx.get(self._url("/v1/models"), timeout=2, trust_env=False)
         except httpx.HTTPError:
             return False
         if response.status_code != 200:
@@ -684,75 +700,13 @@ class Resident:
         return isinstance(data, list) and bool(data)
 
     def _launch(self, exe: Path, args: list[str]) -> None:
-        if proc.closing() or proc.cancelled():
-            raise RuntimeError("cancelled")
-        log_dir = config.VENDOR / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / "sd.log"
-        if log_path.is_file() and log_path.stat().st_size > 2_000_000:
-            backup = log_dir / "sd.log.1"
-            backup.unlink(missing_ok=True)
-            log_path.replace(backup)
-        handle = open(log_path, "a", encoding="utf-8")
-        log.info("starting sd-server")
-        try:
-            flags = 0
-            if os.name == "nt":
-                flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-            self._proc = subprocess.Popen(
-                args,
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                cwd=str(exe.parent),
-                creationflags=flags,
-                **({"startupinfo": hidden_kwargs()["startupinfo"]} if os.name == "nt" else {}),
-            )
-            proc.register(self._proc)
-            if proc.closing() or proc.cancelled():
-                self._stop_locked()
-                raise RuntimeError("cancelled")
-        finally:
-            handle.close()
+        self._proc = proc.launch_server(exe, args, config.VENDOR / "logs" / "sd.log")
 
     def _stop_locked(self) -> bool:
-        from neuralcomic.engines.llm import _image_name, _pids_on_port
-
-        killed = False
-        pids = []
-        if self._proc is not None and self._proc.poll() is None:
-            pids.append(self._proc.pid)
+        current = self._proc
         self._proc = None
         self._key = None
-        for pid in _pids_on_port(config.SD_PORT):
-            if _image_name(pid).casefold() in _SERVER_NAMES:
-                pids.append(pid)
-        seen = set()
-        for pid in pids:
-            if pid in seen or pid <= 0:
-                continue
-            seen.add(pid)
-            proc.kill_tree(pid)
-            proc.forget(pid)
-            killed = True
-        if killed:
-            time.sleep(0.4)
-        return killed
-
-    def _clear_port(self) -> None:
-        from neuralcomic.engines.llm import _image_name, _pids_on_port
-
-        for pid in _pids_on_port(config.SD_PORT):
-            name = _image_name(pid).casefold()
-            if not name:
-                continue
-            if name in _SERVER_NAMES:
-                proc.kill_tree(pid)
-                proc.forget(pid)
-                continue
-            raise RuntimeError(
-                f"port {config.SD_PORT} is in use by another program. Close it and try again."
-            )
+        return proc.stop_process(current)
 
     def _failure(self, detail: str = "") -> str:
         text = detail or self._log_tail()

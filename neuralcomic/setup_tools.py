@@ -271,14 +271,11 @@ def install_voice(engine: str, vendor: Path | None = None, on_progress=None, sho
             raise DownloadCancelled()
         file_total = int(sizes.get(url) or 0)
 
-        def report(received: int, reported: int, base: int = done, whole: int = total) -> None:
+        def report(received: int, reported: int, base: int = done, step: str = label) -> None:
             if on_progress is None:
                 return
             got = base + max(0, received)
-            span = whole
-            if reported:
-                span = max(span, base + reported)
-            on_progress(label, got, span)
+            on_progress(step, got, max(total, base + reported) if reported else total)
 
         if not _archive_ok(dest):
             dest.unlink(missing_ok=True)
@@ -312,12 +309,13 @@ def _player_message(exc: Exception) -> str:
 
 
 def _archive_ok(path: Path) -> bool:
-    if not path.is_file() or path.stat().st_size < 8:
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(16)
+    except OSError:
         return False
-    head = path.read_bytes()[:16].lstrip().lower()
-    if head.startswith(b"<!") or head.startswith(b"<html") or head.startswith(b"<htm"):
+    if len(raw) < 8 or raw.lstrip().lower().startswith((b"<!", b"<htm")):
         return False
-    raw = path.read_bytes()[:3]
     if path.suffix.lower() == ".zip":
         return raw.startswith(b"PK")
     if path.name.endswith(".bz2"):
@@ -517,9 +515,6 @@ class Installer:
     def _run(self) -> None:
         try:
             self._install()
-            cache = self._vendor() / "downloads"
-            if cache.is_dir():
-                shutil.rmtree(cache, ignore_errors=True)
             self._set(running=False, error="", detail="", received=0, total=0)
             log.info("tools are ready in %s", self._vendor())
         except Exception as exc:
@@ -532,7 +527,8 @@ class Installer:
         self._needs = _needs(vendor, self._pins)
         cache = vendor / "downloads"
         cache.mkdir(parents=True, exist_ok=True)
-        self._bar = _Progress(self, self._archive_plan(vendor, cache))
+        plan = self._archive_plan(vendor, cache)
+        self._bar = _Progress(self, plan)
         self._bar.start()
         try:
             self._story(vendor, cache)
@@ -541,6 +537,12 @@ class Installer:
             self._bar = None
         if not tools_ready(vendor):
             raise RuntimeError("archive did not contain the tools")
+        # Other installers share this folder, including resumable model downloads.
+        for item in plan:
+            try:
+                item["dest"].unlink(missing_ok=True)
+            except OSError:
+                log.warning("Could not remove installer archive %s", item["dest"])
 
     def _archive_plan(self, vendor: Path, cache: Path) -> list[dict]:
         """The archives this run still has to fetch, in the order they download."""

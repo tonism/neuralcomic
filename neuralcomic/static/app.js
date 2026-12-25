@@ -78,7 +78,10 @@ const act = document.querySelector("#act");
 const finish = document.querySelector("#finish");
 const replay = document.querySelector("#replay");
 const home = document.querySelector("#home");
-const voice = document.querySelector("#voice");
+const audio = createSceneAudio(document.querySelector("#voice"));
+document.addEventListener("pointerdown", audio.resume, true);
+document.addEventListener("keydown", audio.resume, true);
+window.addEventListener("pagehide", audio.stop);
 const choiceButtons = [0, 1, 2].map((index) => document.querySelector(`#choice-${index}`));
 const trouble = document.querySelector("#trouble");
 const troubleText = document.querySelector("#trouble-text");
@@ -90,7 +93,7 @@ const state = {
   screen: "",
   session: null,
   job: null,
-  audioKey: "",
+  heardScene: false,
   busy: false,
   opened: false,
   progressTimer: 0,
@@ -198,20 +201,7 @@ function waitForSetupRetry() {
 function whenShown(screen) {
   if (reduceMotion.matches || !screen._justShown) return Promise.resolve();
   screen._justShown = false;
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      screen.removeEventListener("transitionend", onEnd);
-      resolve();
-    };
-    const onEnd = (event) => {
-      if (event.target === screen && event.propertyName === "opacity") finish();
-    };
-    screen.addEventListener("transitionend", onEnd);
-    setTimeout(finish, motionMs() + 80);
-  });
+  return new Promise((resolve) => afterTransition(screen, "opacity", resolve));
 }
 
 async function watchSetup() {
@@ -306,6 +296,22 @@ function motionMs() {
   return raw.endsWith("ms") ? value : value * 1000;
 }
 
+function afterTransition(node, property, done) {
+  if (reduceMotion.matches) return done();
+  const finish = () => {
+    clearTimeout(timer);
+    node.removeEventListener("transitionend", onEnd);
+    done();
+  };
+  const onEnd = (event) => {
+    if (event.target === node && event.propertyName === property) finish();
+  };
+  // A cancelled transition may never fire. Clean up even if the caller has
+  // already switched views and no longer needs the completion callback.
+  const timer = setTimeout(finish, motionMs() + 80);
+  node.addEventListener("transitionend", onEnd);
+}
+
 function slideHeight(element, open, arm) {
   const token = (element._slideToken = (element._slideToken || 0) + 1);
   const from = Math.ceil(element.getBoundingClientRect().height);
@@ -327,23 +333,14 @@ function slideHeight(element, open, arm) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
-    let settled = false;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      element.removeEventListener("transitionend", onEnd);
+    afterTransition(element, "height", () => {
       finish();
       resolve();
-    };
-    const onEnd = (event) => {
-      if (event.target === element && event.propertyName === "height") done();
-    };
-    element.addEventListener("transitionend", onEnd);
+    });
     element.style.transition = "height var(--motion) ease, opacity var(--motion) ease";
     void element.offsetHeight;
     if (arm) arm();
     element.style.height = `${target}px`;
-    setTimeout(done, motionMs() + 80);
   });
 }
 
@@ -822,7 +819,12 @@ function clearPage() {
 }
 
 async function showTitle() {
+  document.title = "Neural Comic";
   playToken += 1;
+  memoryToken += 1;
+  stopProgress();
+  state.job = null;
+  state.musicHold = null;
   state.busy = true;
   state.opened = false;
   begin.disabled = true;
@@ -832,9 +834,7 @@ async function showTitle() {
   hideLoadingTrouble();
   health.hidden = true;
   health.textContent = "";
-  voice.pause();
-  stopMusic();
-  main.classList.remove("dimmed");
+  audio.stop();
   state.session = null;
   paintCompact(false);
   clearPage();
@@ -973,18 +973,6 @@ function lockDecisions() {
   act.disabled = true;
   replay.hidden = true;
   finish.hidden = true;
-}
-
-async function revealScene(session) {
-  if (!reduceMotion.matches) {
-    main.classList.add("swap");
-    await sleep(680);
-  }
-  actionInput.value = "";
-  adopt(session, true, false);
-  setDock("ready");
-  main.classList.remove("swap", "dimmed");
-  playNarration();
 }
 
 function hideDecisions() {
@@ -1189,6 +1177,7 @@ async function watchMemory(sessionId) {
     try {
       body = await getJson(`/api/remember/${sessionId}`);
     } catch {
+      if (memoryToken === token) paintCompact(false);
       return;
     }
     if (memoryToken !== token) return;
@@ -1201,95 +1190,57 @@ async function watchMemory(sessionId) {
   }
 }
 
-function clipIsPlaying(src) {
-  if (!src || voice.paused || voice.ended) return false;
-  return state.audioKey === src || voice.src.endsWith(src);
+function narrationClips(session) {
+  const scene = currentScene(session);
+  return ((scene && scene.panels) || [])
+    .filter((panel) => panel && panel.audio)
+    .map((panel) => mediaUrl(session.id, panel.audio));
 }
 
-function playNarration(force = false) {
-  const session = state.session;
-  if (!session) return;
-  const clips = (currentScene(session).panels || []).filter((panel) => panel && panel.audio);
-  if (!clips.length) {
-    setMusicDuck(false);
-    return;
+function updateScene(session, speak) {
+  state.session = session;
+  paint(session);
+  const scene = currentScene(session);
+  const panel = scene && (scene.panels || [])[0];
+  if (panel && panel.music) {
+    audio.setMusic(mediaUrl(session.id, panel.music), scene.music, session.bible && session.bible.music_bpm);
   }
-  if (!force && clips.some((panel) => clipIsPlaying(mediaUrl(session.id, panel.audio)))) return;
-  let index = 0;
-  const playNext = () => {
-    if (index >= clips.length) {
-      setMusicDuck(false);
-      return;
+  if (speak && !state.heardScene) {
+    const clips = narrationClips(session);
+    if (clips.length) {
+      state.heardScene = true;
+      audio.narrate(clips);
     }
-    const src = mediaUrl(session.id, clips[index].audio);
-    index += 1;
-    state.audioKey = src;
-    setMusicDuck(true);
-    voice.src = src;
-    if (force) {
-      try { voice.currentTime = 0; } catch { /* The file has not loaded yet. */ }
-    }
-    voice.play().catch(() => setMusicDuck(false));
-  };
-  voice.onended = playNext;
-  playNext();
+  }
 }
 
 function adopt(session, reset, speak) {
   const changed = !state.session || state.session.id !== session.id || state.session.scenes.length !== session.scenes.length;
-  state.session = session;
   if (changed || reset) {
-    state.audioKey = "";
+    audio.stopNarration();
+    state.heardScene = false;
     hideDecisions();
   }
-  paint(session);
-  handMusic(session);
+  updateScene(session, speak);
   if (!state.busy && session.scenes && session.scenes.length && !session.complete && !state.opened) {
     hideDecisions();
     finish.hidden = false;
   }
   if ((session.complete || state.opened) && !state.busy) showDecisions(session);
-  if (speak) playNarration();
-}
-
-function sceneHasAudio(session) {
-  return ((currentScene(session) && currentScene(session).panels) || []).some((panel) => panel && panel.audio);
-}
-
-async function showOpenScene(session, opening, first) {
-  if (first && !opening && !reduceMotion.matches) {
-    main.classList.add("swap");
-    await sleep(680);
-  }
-  if (first && opening) showScreen("stage");
-  if (first) actionInput.value = "";
-  adopt(session, first, false);
-  main.classList.remove("swap", "dimmed");
-  if (!state.heardScene && sceneHasAudio(session)) {
-    state.heardScene = true;
-    playNarration();
-  }
 }
 
 function settleCaughtUp(session) {
   if (!session || !state.session || state.session.id !== session.id) return;
   if (state.session.scenes.length !== session.scenes.length) return;
-  state.session = session;
-  paint(session);
-  handMusic(session);
-  if (!state.heardScene && sceneHasAudio(session)) {
-    state.heardScene = true;
-    playNarration();
-  }
+  updateScene(session, true);
 }
 
 async function poll(jobId, opening, token = playToken, generation = 0) {
+  if (playToken !== token) throw cancelled();
   if (!generation) generation = ++pollGeneration;
   const owns = () => pollGeneration === generation && playToken === token;
   state.busy = true;
-  state.heardScene = false;
   let shown = false;
-  let choicesOpen = false;
   if (!opening) {
     lockDecisions();
     if (!state.remembering) setDock("working");
@@ -1321,7 +1272,8 @@ async function poll(jobId, opening, token = playToken, generation = 0) {
         }
         if (job.session_id && !job.error) {
           try {
-            settleCaughtUp(await getJson(`/api/sessions/${job.session_id}`));
+            const session = await getJson(`/api/sessions/${job.session_id}`);
+            if (playToken === token) settleCaughtUp(session);
           } catch (error) {
             /* The next scene already owns the page. */
           }
@@ -1330,7 +1282,7 @@ async function poll(jobId, opening, token = playToken, generation = 0) {
       }
       state.job = job;
       const writing = !state.remembering || sceneClock(job);
-      if (!choicesOpen && !opening && writing) {
+      if (!shown && !opening && writing) {
         if (!dock.classList.contains("working")) {
           workFill.style.transition = "none";
           workFill.style.width = "0%";
@@ -1339,9 +1291,9 @@ async function poll(jobId, opening, token = playToken, generation = 0) {
         }
         setDock("working");
       }
-      if (!choicesOpen && writing) paintProgress(job);
+      if (!shown && writing) paintProgress(job);
       const onStage = shown || (!opening && state.screen === "stage");
-      if (choicesOpen && !job.done && !job.error && owns()) {
+      if (shown && !job.done && !job.error) {
         paintCatchup(job);
       } else if (!writing && !job.error) {
         /* Compaction keeps its own corner chip. The scene bar waits. */
@@ -1362,6 +1314,7 @@ async function poll(jobId, opening, token = playToken, generation = 0) {
       }
       if ((job.visible || job.done) && job.session_id && !job.error) {
         const session = await getJson(`/api/sessions/${job.session_id}`);
+        if (playToken !== token) return;
         if (!owns()) {
           if (job.done) {
             settleCaughtUp(session);
@@ -1371,57 +1324,31 @@ async function poll(jobId, opening, token = playToken, generation = 0) {
           continue;
         }
         if (!shown) {
-          if (job.done) {
-            hideTrouble();
-            hideLoadingTrouble();
-          } else {
-            dismissTrouble();
+          if (job.done) hideTrouble();
+          else dismissTrouble();
+          if (!opening && !reduceMotion.matches) {
+            main.classList.add("swap");
+            await sleep(680);
+            if (!owns()) return;
           }
-          await showOpenScene(session, opening, true);
-          if (!owns()) {
-            if (job.done) return;
-            shown = true;
-            await sleep(700);
-            continue;
-          }
-          shown = true;
-        } else if (!job.done) {
-          settleCaughtUp(session);
+          if (opening) showScreen("stage");
+          actionInput.value = "";
         }
-        if (!job.done && !choicesOpen) {
-          choicesOpen = true;
+        if (!shown || job.done) {
+          // A fast job can be visible and done on the same poll. Reveal it
+          // once; only a finished scene should start the memory watcher.
           state.busy = false;
-          state.opened = true;
+          state.opened = !job.done;
+          adopt(session, !shown, true);
+          main.classList.remove("swap", "dimmed");
           setDock("ready");
+          if (job.done) break;
+          shown = true;
           stopProgress();
           paintLate(workLate, false);
-          fadeLine(status, "");
-          showDecisions(session);
-          if (owns()) paintCatchup(job);
-        }
-        if (job.done) {
-          state.busy = false;
-          state.opened = false;
-          if (!shown) {
-            hideTrouble();
-            hideLoadingTrouble();
-            if (opening) {
-              showScreen("stage");
-              main.classList.remove("dimmed");
-              adopt(session, true, true);
-            } else {
-              await revealScene(session);
-            }
-          } else {
-            adopt(session, false, false);
-            if (!state.heardScene && sceneHasAudio(session)) {
-              state.heardScene = true;
-              playNarration();
-            }
-            setDock("ready");
-            showDecisions(session);
-          }
-          break;
+          paintCatchup(job);
+        } else {
+          settleCaughtUp(session);
         }
       } else if (job.done) {
         if (!owns()) return;
@@ -1545,6 +1472,7 @@ function paintLoadingTrouble(retrying) {
 async function presentOpeningFailure(error, theme, token, styles = {}) {
   if (playToken !== token || error.name === "Cancelled") return;
   const session = await rememberSession(error.sessionId);
+  if (playToken !== token) return;
   const message = explainProblem(error.message);
   const music = optionalRole(message) === "music";
   let mode = "start";
@@ -1583,6 +1511,7 @@ async function beginOpeningRepair({ silent = false } = {}) {
     if (playToken !== token || error.name === "Cancelled") return;
     if (!state.trouble) state.trouble = problem;
     const session = await rememberSession(error.sessionId);
+    if (playToken !== token) return;
     const failedMusic = optionalRole(state.trouble.message) === "music";
     if (session && (session.scenes || []).length && (!session.complete || failedMusic)) state.trouble.mode = "finish";
     state.trouble.message = explainProblem(error.message);
@@ -1598,11 +1527,12 @@ async function beginOpeningRepair({ silent = false } = {}) {
 }
 
 async function rememberSession(sessionId) {
+  const token = playToken;
   const id = sessionId || (state.session && state.session.id);
   if (!id) return state.session;
   try {
     const session = await getJson(`/api/sessions/${id}`);
-    state.session = session;
+    if (playToken === token) state.session = session;
     return session;
   } catch {
     return state.session;
@@ -1625,6 +1555,7 @@ async function beginRepair({ silent = false } = {}) {
     if (!state.trouble) state.trouble = problem;
     const showing = state.session ? state.session.scenes.length : 0;
     const session = await rememberSession(error.sessionId);
+    if (playToken !== token) return;
     if (session && !session.complete && (session.scenes || []).length) {
       state.trouble.mode = "finish";
       if (state.screen === "stage" && showing >= session.scenes.length) paint(session);
@@ -1650,6 +1581,7 @@ async function handleFailure(error, context) {
   let mode = context.mode;
   const shownCount = state.session ? state.session.scenes.length : 0;
   const session = await rememberSession(error.sessionId);
+  if (playToken !== context.token) return;
   const message = explainProblem(error.message);
   const music = optionalRole(message) === "music";
   if (session && session.scenes.length) {
@@ -1807,7 +1739,10 @@ async function startTheme(theme, options = {}) {
 }
 
 async function openSession(id) {
+  if (state.busy || state.screen !== "title") return;
+  const token = playToken;
   const session = await getJson(`/api/sessions/${id}`);
+  if (playToken !== token || state.busy || state.screen !== "title") return;
   state.job = null;
   state.busy = false;
   state.opened = false;
@@ -1930,20 +1865,10 @@ function closeDialog(dialog) {
   if (!dialog || !dialog.open || dialog.classList.contains("closing")) return;
   dialog.classList.add("closing");
   dialog.classList.remove("shown");
-  let settled = false;
-  const finish = () => {
-    if (settled) return;
-    settled = true;
-    dialog.removeEventListener("transitionend", onEnd);
+  afterTransition(dialog, "opacity", () => {
     dialog.classList.remove("closing");
     if (dialog.open) dialog.close();
-  };
-  const onEnd = (event) => {
-    if (event.target === dialog && event.propertyName === "opacity") finish();
-  };
-  dialog.addEventListener("transitionend", onEnd);
-  if (reduceMotion.matches) finish();
-  else setTimeout(finish, motionMs() + 80);
+  });
 }
 
 function paintInstruct(bible) {
@@ -2020,6 +1945,7 @@ troubleRetry.addEventListener("click", async () => {
 async function skipPiece() {
   const problem = state.trouble;
   if (!problem || !problem.optional || !state.session) return;
+  const token = playToken;
   troubleSkip.disabled = true;
   loadingSkip.disabled = true;
   const opening = Boolean(problem.opening);
@@ -2029,13 +1955,14 @@ async function skipPiece() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: state.session.id, role: problem.optional }),
     });
+    if (playToken !== token) return;
     hideTrouble();
     hideLoadingTrouble();
     state.trouble = null;
     state.busy = false;
     await finishScene({ repair: true, opening });
   } catch (error) {
-    if (error.name === "Cancelled") return;
+    if (playToken !== token || error.name === "Cancelled") return;
     if (!state.trouble) {
       state.trouble = problem;
     }
@@ -2069,7 +1996,7 @@ loadingAbort.addEventListener("click", showTitle);
 
 replay.addEventListener("click", () => {
   if (!state.session) return;
-  playNarration(true);
+  audio.narrate(narrationClips(state.session), true);
 });
 
 home.addEventListener("click", showTitle);
@@ -2118,251 +2045,6 @@ const modelButtons = {
   music: document.querySelector("#model-music"),
 };
 const modelRoleIds = ["text", "image", "voice", "music"];
-function musicBpm(session) {
-  const bpm = session && session.bible && Number(session.bible.music_bpm);
-  if (!bpm || bpm < 60 || bpm > 160) return 90;
-  return bpm;
-}
-
-function musicBarSeconds(session) {
-  return (4 * 60) / musicBpm(session);
-}
-
-const MUSIC_OPEN = 0.32;
-const MUSIC_DUCK = 0.1;
-const MUSIC_DUCK_MS = 420;
-function makeMusicVoice() {
-  return { gain: null, node: null, level: 0, buffer: null, origin: 0 };
-}
-let musicCtx = null;
-let musicMaster = null;
-let musicLive = makeMusicVoice();
-let musicIdle = makeMusicVoice();
-let musicSrc = "";
-let musicPending = "";
-let musicGain = MUSIC_OPEN;
-let musicRest = MUSIC_OPEN;
-let musicFade = 0;
-let musicGainRamp = 0;
-const musicBuffers = new Map();
-document.addEventListener("pointerdown", () => musicGraph(), true);
-document.addEventListener("keydown", () => musicGraph(), true);
-
-function musicGraph() {
-  if (musicCtx) {
-    if (musicCtx.state === "suspended") musicCtx.resume();
-    return musicCtx;
-  }
-  const Ctx = window.AudioContext || window.webkitAudioContext;
-  musicCtx = new Ctx();
-  musicMaster = musicCtx.createGain();
-  musicMaster.gain.value = musicGain;
-  musicMaster.connect(musicCtx.destination);
-  for (const voice of [musicLive, musicIdle]) {
-    voice.gain = musicCtx.createGain();
-    voice.gain.gain.value = voice.level;
-    voice.gain.connect(musicMaster);
-  }
-  return musicCtx;
-}
-
-function loadMusic(src) {
-  const cached = musicBuffers.get(src);
-  if (cached) return cached;
-  const pending = fetch(src).then((response) => {
-    if (!response.ok) throw new Error(String(response.status));
-    return response.arrayBuffer();
-  }).then((bytes) => musicGraph().decodeAudioData(bytes));
-  musicBuffers.set(src, pending);
-  pending.catch(() => musicBuffers.delete(src));
-  return pending;
-}
-
-function applyMusicLevel(voice, amount) {
-  if (!voice) return;
-  voice.level = amount;
-  if (voice.gain) voice.gain.gain.value = Math.max(0, Math.min(1, amount));
-}
-
-function paintMusicGain() {
-  if (musicMaster) musicMaster.gain.value = musicGain;
-  for (const voice of [musicLive, musicIdle]) {
-    if (voice.gain) voice.gain.gain.value = Math.max(0, Math.min(1, voice.level));
-  }
-}
-
-function rampMusicGain(target, ms) {
-  const token = musicGainRamp + 1;
-  musicGainRamp = token;
-  const from = musicGain;
-  const started = performance.now();
-  const step = () => {
-    if (musicGainRamp !== token) return;
-    const t = Math.min(1, (performance.now() - started) / Math.max(1, ms));
-    const eased = t * t * (3 - 2 * t);
-    musicGain = from + (target - from) * eased;
-    paintMusicGain();
-    if (t < 1) requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
-}
-
-function setMusicDuck(on) {
-  musicRest = on ? MUSIC_DUCK : MUSIC_OPEN;
-  // A clip that has not started yet fades toward this level from silence.
-  if (!musicSrc) return;
-  rampMusicGain(musicRest, MUSIC_DUCK_MS);
-}
-
-function stopVoice(voice) {
-  if (!voice || !voice.node) return;
-  try {
-    voice.node.stop();
-  } catch {
-    /* The phrase already ended. */
-  }
-  voice.node.disconnect();
-  voice.node = null;
-  voice.buffer = null;
-  voice.origin = 0;
-}
-
-function stopMusic() {
-  musicFade += 1;
-  musicGainRamp += 1;
-  musicSrc = "";
-  musicPending = "";
-  musicRest = MUSIC_OPEN;
-  musicGain = MUSIC_OPEN;
-  for (const slot of [musicLive, musicIdle]) {
-    stopVoice(slot);
-    slot.level = 0;
-    if (slot.gain) {
-      try {
-        slot.gain.disconnect();
-      } catch {
-        /* The gain node is already gone. */
-      }
-      slot.gain = null;
-    }
-  }
-  const ctx = musicCtx;
-  musicCtx = null;
-  musicMaster = null;
-  if (ctx && ctx.state !== "closed") ctx.close().catch(() => {});
-}
-
-window.addEventListener("pagehide", () => {
-  voice.pause();
-  voice.removeAttribute("src");
-  stopMusic();
-});
-
-function sceneMusic(session) {
-  const scene = currentScene(session);
-  const panel = scene && (scene.panels || [])[0];
-  if (!scene || !panel || !panel.music) return { src: "", hold: false, mode: "hold" };
-  return {
-    src: mediaUrl(session.id, panel.music),
-    hold: scene.music === "hold",
-    mode: scene.music || "hold",
-  };
-}
-
-function voicePosition(voice) {
-  if (!voice.buffer || !musicCtx) return 0;
-  const duration = voice.buffer.duration;
-  let elapsed = musicCtx.currentTime - voice.origin;
-  elapsed %= duration;
-  if (elapsed < 0) elapsed += duration;
-  return elapsed;
-}
-
-function alignedOffset(outgoing, buffer, session) {
-  const bar = musicBarSeconds(session);
-  const there = voicePosition(outgoing);
-  const phase = there % bar;
-  const duration = buffer.duration;
-  if (!duration || !Number.isFinite(duration)) return 0;
-  const sameBar = Math.floor(there / bar) * bar + phase;
-  if (sameBar < duration) return sameBar;
-  if (phase < duration) return phase;
-  return 0;
-}
-
-function startVoice(voice, buffer, when, offset) {
-  musicGraph();
-  stopVoice(voice);
-  const duration = buffer.duration;
-  if (!duration) return;
-  const wrapped = ((offset % duration) + duration) % duration;
-  const startAt = Math.max(when, musicCtx.currentTime);
-  const position = (wrapped + Math.max(0, startAt - when)) % duration;
-  const node = musicCtx.createBufferSource();
-  node.buffer = buffer;
-  // The device repeats the phrase. An audio element would seek to the
-  // start and play silence while it does, and the page would have to stay
-  // awake to keep feeding a buffer.
-  node.loop = true;
-  node.connect(voice.gain);
-  node.start(startAt, position);
-  voice.node = node;
-  voice.buffer = buffer;
-  voice.origin = startAt - position;
-}
-
-function handMusic(session) {
-  if (!session) return;
-  const next = sceneMusic(session);
-  if (!next.src) return;
-  if (next.hold && musicSrc) return;
-  if (next.src === musicSrc || next.src === musicPending) return;
-  const fadeToken = musicFade + 1;
-  musicFade = fadeToken;
-  const starting = !musicSrc;
-  musicPending = next.src;
-  loadMusic(next.src).then((buffer) => {
-    if (musicFade !== fadeToken) return;
-    if (starting) musicGain = 0;
-    musicGraph();
-    musicSrc = next.src;
-    musicPending = "";
-    if (starting) {
-      // The first phrase has nothing under it, so it rises from silence.
-      // Narration already playing holds that rise at the ducked level.
-      applyMusicLevel(musicLive, 1);
-      paintMusicGain();
-      startVoice(musicLive, buffer, musicCtx.currentTime, 0);
-      rampMusicGain(musicRest, musicBarSeconds(session) * 1000);
-      return;
-    }
-    const outgoing = musicLive;
-    const incoming = musicIdle;
-    // A lean sits on the loop already playing for two bars, on the same beat.
-    const bars = next.mode === "lean" ? 2 : 1;
-    const fadeMs = musicBarSeconds(session) * bars * 1000;
-    applyMusicLevel(incoming, 0);
-    startVoice(incoming, buffer, musicCtx.currentTime, alignedOffset(outgoing, buffer, session));
-    const started = performance.now();
-    const step = () => {
-      if (musicFade !== fadeToken) return;
-      const t = Math.min(1, (performance.now() - started) / fadeMs);
-      applyMusicLevel(outgoing, 1 - t);
-      applyMusicLevel(incoming, t);
-      if (t < 1) {
-        requestAnimationFrame(step);
-        return;
-      }
-      stopVoice(outgoing);
-      applyMusicLevel(outgoing, 0);
-      musicLive = incoming;
-      musicIdle = outgoing;
-    };
-    requestAnimationFrame(step);
-  }).catch(() => {
-    if (musicFade === fadeToken) musicPending = "";
-  });
-}
 let modelState = null;
 let modelBaseline = null;
 let modelDraft = null;
@@ -2713,7 +2395,9 @@ function scheduleFromWatch(room) {
   const musicCpu = Boolean(music && music.cpu);
   const musicLater = Boolean(music && !music.cpu);
   const imageInWrite = has("text") && has("image") && watchFits(["text", "image"], room);
-  const drawPresent = ["image", "voice", musicCpu ? "music" : ""].filter((role) => role && has(role));
+  const together = ["image", "voice", musicCpu ? "music" : ""].filter((role) => role && has(role));
+  const voiceAfterPage = has("image") && has("voice") && !watchFits(together, room);
+  const drawPresent = together.filter((role) => role !== "voice" || !voiceAfterPage);
   const textInDraw = has("text") && watchFits(["text", ...drawPresent], room);
   let kept = ["text", "image"].filter(has);
   if (musicLater) {
@@ -2739,9 +2423,10 @@ function scheduleFromWatch(room) {
   const moments = [
     moment("write", ["text", ...(imageInWrite ? ["image"] : [])], has("text") && !watchFits(["text"], room)),
     moment("draw", [...(textInDraw ? ["text"] : []), ...drawPresent], drawPresent.length > 0 && !watchFits(drawPresent, room)),
+    voiceAfterPage ? moment("speak", ["voice"], !watchFits(["voice"], room)) : null,
     musicLater ? moment("score", ["music", ...kept], scoreOver) : null,
   ].filter(Boolean);
-  return { keep_text: textInDraw, keep_image: imageInWrite, moments };
+  return { keep_text: textInDraw, keep_image: imageInWrite, voice_after_page: voiceAfterPage, moments };
 }
 
 function scheduleDraft() {
@@ -2767,7 +2452,9 @@ function scheduleFromFiles() {
   const music = seats.music;
   const musicCpu = Boolean(music && music.cpu);
   const musicLater = Boolean(music && !music.cpu);
-  const draw = [image, voice, musicCpu ? music : null].filter(Boolean);
+  const together = [image, voice, musicCpu ? music : null].filter(Boolean);
+  const voiceAfterPage = Boolean(image && voice) && !fitsLoad(together, room);
+  const draw = [image, voiceAfterPage ? null : voice, musicCpu ? music : null].filter(Boolean);
   const keepText = Boolean(text) && fitsLoad([text, ...draw], room);
   const keepImage = Boolean(text && image) && fitsLoad([text, image], room);
   let textInScore = false;
@@ -2799,9 +2486,10 @@ function scheduleFromFiles() {
     moment("draw", "While drawing", new Set([
       ...(keepText ? ["text"] : []),
       ...(image ? ["image"] : []),
-      ...(voice ? ["voice"] : []),
+      ...(voice && !voiceAfterPage ? ["voice"] : []),
       ...(musicCpu ? ["music"] : []),
     ])),
+    moment("speak", "While narrating", new Set(voiceAfterPage ? ["voice"] : [])),
     moment("score", "While composing", new Set([
       ...(textInScore ? ["text"] : []),
       ...(imageInScore ? ["image"] : []),
@@ -2811,6 +2499,7 @@ function scheduleFromFiles() {
   return {
     keep_text: keepText,
     keep_image: keepImage,
+    voice_after_page: voiceAfterPage,
     moments,
   };
 }
@@ -2846,9 +2535,9 @@ function residentSlices(moment, kind) {
 function phaseLabel(ids, onlyRow) {
   // All loaded is the one row that already holds every phase. A merged
   // stretch beside another row is named for the phases inside it.
-  const order = ["write", "draw", "score"].filter((id) => ids.has(id));
+  const order = ["write", "draw", "speak", "score"].filter((id) => ids.has(id));
   if (onlyRow && order.length > 1) return "All loaded";
-  const names = { write: "writing", draw: "drawing", score: "composing" };
+  const names = { write: "writing", draw: "drawing", speak: "narrating", score: "composing" };
   const words = order.map((id) => names[id]);
   if (!words.length) return "While writing";
   return `While ${words.join(" and ")}`;
@@ -2871,7 +2560,7 @@ function memoryBars(moments) {
   return groups.map((group) => {
     const ids = new Set(group.moments.map((item) => item.id));
     const label = phaseLabel(ids, onlyRow);
-    const key = ["write", "draw", "score"].filter((id) => ids.has(id)).join("+");
+    const key = ["write", "draw", "speak", "score"].filter((id) => ids.has(id)).join("+");
     const present = { roles: ["text", "image", "voice", "music"].filter((role) => group.moments.some((moment) => moment.roles.includes(role))) };
     const gpu = residentSlices(present, "gpu");
     const ram = residentSlices(present, "ram");
@@ -3874,22 +3563,6 @@ function appendFetchMeter(parent, job) {
 
 let askFade = 0;
 
-function afterFade(node, done) {
-  let settled = false;
-  const finish = () => {
-    if (settled) return;
-    settled = true;
-    node.removeEventListener("transitionend", onEnd);
-    done();
-  };
-  const onEnd = (event) => {
-    if (event.target === node && event.propertyName === "opacity") finish();
-  };
-  node.addEventListener("transitionend", onEnd);
-  if (reduceMotion.matches) finish();
-  else setTimeout(finish, motionMs() + 80);
-}
-
 function revealAsk() {
   askFade += 1;
   modelAsk.hidden = false;
@@ -3907,7 +3580,7 @@ function hideAsk() {
   const token = ++askFade;
   modelAsk.classList.add("closing");
   modelAsk.classList.remove("shown");
-  afterFade(modelAsk, () => {
+  afterTransition(modelAsk, "opacity", () => {
     if (askFade !== token) return;
     modelAsk.classList.remove("closing");
     modelAsk.hidden = true;
@@ -4284,19 +3957,13 @@ function setModelView(next) {
   void modelMenuClip.offsetHeight;
   modelMenuClip.style.transition = "height var(--motion) ease";
   modelMenuClip.style.height = `${to}px`;
-  const finish = () => {
+  afterTransition(modelMenuClip, "height", () => {
     if (modelMenuClip._viewToken !== token) return;
-    modelMenuClip.removeEventListener("transitionend", onEnd);
     modelPanesRevealed = false;
     releaseModelClip();
     modelSimple.hidden = modelView !== "simple";
     modelAdvanced.hidden = modelView !== "advanced";
-  };
-  const onEnd = (event) => {
-    if (event.target === modelMenuClip && event.propertyName === "height") finish();
-  };
-  modelMenuClip.addEventListener("transitionend", onEnd);
-  setTimeout(finish, motionMs() + 80);
+  });
 }
 
 function setApplying(button, on) {

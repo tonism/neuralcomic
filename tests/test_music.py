@@ -58,6 +58,32 @@ class MusicPlanTests(unittest.TestCase):
         self.assertEqual(plan_take("lean", False), "fresh")
         self.assertEqual(plan_take("break", True), "fresh")
 
+    def test_a_hold_moves_the_loop_into_the_new_scene_folder(self):
+        from neuralcomic import config, session_store
+        from neuralcomic.engines.music import keep_held_loop
+
+        rate = 8000
+        samples = array.array("h", [2000] * (rate * 2))
+        with tempfile.TemporaryDirectory() as tmp:
+            saves = Path(tmp)
+            session_id = "ab" * 16
+            previous = saves / session_id / "s0" / "music.wav"
+            write_wav(previous, samples, 1, rate)
+            session = {
+                "id": session_id,
+                "scenes": [
+                    {"music": "break", "panels": [{"music": "s0/music.wav"}]},
+                    {"music": "hold", "panels": [{}]},
+                ],
+            }
+            with patch.object(config, "SAVES", saves):
+                self.assertTrue(keep_held_loop(session, 1))
+                moved = session_store.directory(session_id) / "s1" / "music.wav"
+                self.assertTrue(moved.is_file())
+                self.assertFalse(previous.exists())
+                session["scenes"][1]["music"] = "lean"
+                self.assertFalse(keep_held_loop(session, 1))
+
     def test_the_same_loop_varies_on_the_sixth_scene(self):
         fresh = {"music": "break"}
         held = {"music": "hold"}
@@ -172,9 +198,11 @@ class LoopTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            with patch("neuralcomic.engines.music.ace_cpp_dir", return_value=root), \
-                 patch("neuralcomic.engines.music._cpp_base", return_value="https://example.com/runner/"), \
-                 patch("neuralcomic.models.download_file", side_effect=fake_download):
+            with (
+                patch("neuralcomic.engines.music.ace_cpp_dir", return_value=root),
+                patch("neuralcomic.engines.music._cpp_base", return_value="https://example.com/runner/"),
+                patch("neuralcomic.models.download_file", side_effect=fake_download),
+            ):
                 ensure_ace_cpp()
                 self.assertEqual(calls, [""] * len(_CPP_FILES))
                 ensure_ace_cpp()

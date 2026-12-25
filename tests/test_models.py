@@ -10,7 +10,15 @@ from unittest.mock import patch
 import httpx
 
 from neuralcomic import config, runtime_models
-from neuralcomic.models import CatalogModel, ModelFile, ModelLibrary, download_file, huggingface_url, seat_id, weight_ready
+from neuralcomic.models import (
+    CatalogModel,
+    ModelFile,
+    ModelLibrary,
+    download_file,
+    huggingface_url,
+    seat_id,
+    weight_ready,
+)
 
 
 def _library(root: Path, text: str) -> ModelLibrary:
@@ -151,22 +159,28 @@ class ModelConfigTests(unittest.TestCase):
         self.assertEqual(anima.cfg, 1)
         self.assertFalse(anima.carries)
         self.assertEqual(anima.sampler, "euler")
-        self.assertEqual([path.name for path in anima.paths], [
-            "anima-turbo-v1.0-Q4_K_M.gguf",
-            "Qwen_Image-VAE.safetensors",
-            "qwen_3_06b_base.safetensors",
-        ])
+        self.assertEqual(
+            [path.name for path in anima.paths],
+            [
+                "anima-turbo-v1.0-Q4_K_M.gguf",
+                "Qwen_Image-VAE.safetensors",
+                "qwen_3_06b_base.safetensors",
+            ],
+        )
         self.assertEqual(tags["qwen-image-2.1-turbo"], "Slow, rich painted pages")
         turbo = next(item for item in config.library.catalog() if item.id == "z-image-turbo")
         self.assertEqual(turbo.title, "Z-Image Turbo Q4_K")
         self.assertEqual(turbo.steps, 8)
         self.assertEqual(turbo.cfg, 1)
         self.assertFalse(turbo.carries)
-        self.assertEqual([path.name for path in turbo.paths], [
-            "z_image_turbo-Q4_K.gguf",
-            "ae.safetensors",
-            "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-        ])
+        self.assertEqual(
+            [path.name for path in turbo.paths],
+            [
+                "z_image_turbo-Q4_K.gguf",
+                "ae.safetensors",
+                "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            ],
+        )
         self.assertEqual(tags["z-image-turbo"], "Sharp, detailed pages")
         self.assertEqual(tags["supertonic"], "Fast, with the occasional wrong emphasis")
         self.assertEqual(tags["espeak"], "Instant, and robotic")
@@ -206,11 +220,14 @@ class ModelConfigTests(unittest.TestCase):
         self.assertEqual(qwen.cfg, 1)
         self.assertFalse(qwen.carries)
         self.assertEqual(qwen.flags, ("--sigmas", "qwen-image-2.1-turbo"))
-        self.assertEqual([path.name for path in qwen.paths], [
-            "qwen-image-2.1-turbo-Q6_K.gguf",
-            "qwen_image_2.1_vae_bf16.safetensors",
-            "Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
-        ])
+        self.assertEqual(
+            [path.name for path in qwen.paths],
+            [
+                "qwen-image-2.1-turbo-Q6_K.gguf",
+                "qwen_image_2.1_vae_bf16.safetensors",
+                "Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
+            ],
+        )
 
     def test_only_the_king_asks_the_server_to_draft(self):
         from neuralcomic.engines.llm import LlmEngine
@@ -256,9 +273,7 @@ class ModelConfigTests(unittest.TestCase):
         messages = director.opening_messages("a dock", {"music_bpm": 80})
         shorter = SimpleNamespace(temperature=None, remind=False, line="Use the backstory.")
         with patch.object(pipeline.runtime_models, "active", return_value=shorter):
-            prepared, temperature = pipeline._prepared_scene(
-                messages, temperature=0.9, theme="a dock"
-            )
+            prepared, temperature = pipeline._prepared_scene(messages, temperature=0.9, theme="a dock")
         self.assertEqual(temperature, 0.9)
         self.assertIn("Use the backstory.", prepared[0]["content"])
         self.assertNotIn(director.LORE_SPEND, prepared[0]["content"])
@@ -271,9 +286,7 @@ class ModelConfigTests(unittest.TestCase):
 
     def test_models_sort_by_size(self):
         for role in ("text", "image", "voice", "music"):
-            ordered = runtime_models.menu_order(
-                [item for item in config.library.catalog() if item.role == role]
-            )
+            ordered = runtime_models.menu_order([item for item in config.library.catalog() if item.role == role])
             if role != "text":
                 self.assertEqual(ordered[0].engine, "none")
             sized = [item for item in ordered if item.engine != "none" and (item.weight > 0 or item.builtin)]
@@ -282,14 +295,11 @@ class ModelConfigTests(unittest.TestCase):
                 sorted(item.weight for item in sized),
             )
             unsized = [item for item in ordered if item.engine != "none" and item.weight <= 0 and not item.builtin]
-            self.assertEqual(ordered[-len(unsized):] if unsized else [], unsized)
+            self.assertEqual(ordered[-len(unsized) :] if unsized else [], unsized)
 
     def test_a_missing_download_uses_the_published_size(self):
         def model(model_id, sizes):
-            files = [
-                ModelFile(Path("missing") / name, "owner/repo", name, "main", "", size)
-                for name, size in sizes
-            ]
+            files = [ModelFile(Path("missing") / name, "owner/repo", name, "main", "", size) for name, size in sizes]
             return CatalogModel(
                 id=model_id,
                 role="image",
@@ -335,9 +345,15 @@ class ModelConfigTests(unittest.TestCase):
             folder=False,
         )
         self.assertTrue(models._needs_remote_size(files[1]))
-        with patch("neuralcomic.models.cached_remote_size", side_effect=lambda item: 100 if item.filename.endswith(".safetensors") else 0):
+        with patch(
+            "neuralcomic.models.cached_remote_size",
+            side_effect=lambda item: 100 if item.filename.endswith(".safetensors") else 0,
+        ):
             self.assertEqual(option.weight, 0)
-        with patch("neuralcomic.models.cached_remote_size", side_effect=lambda item: 100 if item.filename.endswith(".safetensors") else 40):
+        with patch(
+            "neuralcomic.models.cached_remote_size",
+            side_effect=lambda item: 100 if item.filename.endswith(".safetensors") else 40,
+        ):
             self.assertEqual(option.weight, 140)
 
         def head(url, **kwargs):
@@ -349,10 +365,12 @@ class ModelConfigTests(unittest.TestCase):
 
             return Response()
 
-        with patch("neuralcomic.models.cached_remote_size", return_value=0), \
-             patch("neuralcomic.models._tree_sizes", side_effect=OSError("no list")), \
-             patch("neuralcomic.models.httpx.head", side_effect=head), \
-             patch("neuralcomic.models.remember_remote_size") as remember:
+        with (
+            patch("neuralcomic.models.cached_remote_size", return_value=0),
+            patch("neuralcomic.models._tree_sizes", side_effect=OSError("no list")),
+            patch("neuralcomic.models.httpx.head", side_effect=head),
+            patch("neuralcomic.models.remember_remote_size") as remember,
+        ):
             models.prefetch_remote_sizes([option])
         remembered = {call.args[0].filename: call.args[1] for call in remember.call_args_list}
         self.assertEqual(remembered, {"weights.safetensors": 100, "vocab.json": 40})
@@ -521,10 +539,20 @@ class ModelConfigTests(unittest.TestCase):
 
     def test_a_batch_leaves_out_a_model_already_on_this_pc(self):
         present = SimpleNamespace(
-            id="here", role="text", name="Here", engine="sd", present=True, downloadable=True,
+            id="here",
+            role="text",
+            name="Here",
+            engine="sd",
+            present=True,
+            downloadable=True,
         )
         missing = SimpleNamespace(
-            id="away", role="image", name="Away", engine="sd", present=False, downloadable=True,
+            id="away",
+            role="image",
+            name="Away",
+            engine="sd",
+            present=False,
+            downloadable=True,
             missing_files=lambda: [],
         )
 
@@ -550,11 +578,13 @@ class ModelConfigTests(unittest.TestCase):
         runtime_models._fetch_progress.clear()
         runtime_models._fetch_running = False
         try:
-            with patch("neuralcomic.runtime_models._by_id", side_effect=by_id), \
-                 patch("neuralcomic.runtime_models.chatterbox_tool_ready", return_value=True), \
-                 patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True), \
-                 patch("neuralcomic.runtime_models.threading.Thread", _Now), \
-                 patch.object(config.library, "download_model_files", side_effect=capture):
+            with (
+                patch("neuralcomic.runtime_models._by_id", side_effect=by_id),
+                patch("neuralcomic.runtime_models.chatterbox_tool_ready", return_value=True),
+                patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True),
+                patch("neuralcomic.runtime_models.threading.Thread", _Now),
+                patch.object(config.library, "download_model_files", side_effect=capture),
+            ):
                 runtime_models.start_downloads([("text", "here"), ("image", "away")])
                 self.assertEqual(seen, ["away"])
                 runtime_models.start_downloads([("text", "here")])
@@ -580,11 +610,21 @@ class ModelConfigTests(unittest.TestCase):
                 finished.set()
 
         one = SimpleNamespace(
-            id="one", role="text", name="One", engine="sd", present=False, downloadable=True,
+            id="one",
+            role="text",
+            name="One",
+            engine="sd",
+            present=False,
+            downloadable=True,
             missing_files=lambda: [],
         )
         two = SimpleNamespace(
-            id="two", role="image", name="Two", engine="sd", present=False, downloadable=True,
+            id="two",
+            role="image",
+            name="Two",
+            engine="sd",
+            present=False,
+            downloadable=True,
             missing_files=lambda: [],
         )
 
@@ -600,9 +640,11 @@ class ModelConfigTests(unittest.TestCase):
         runtime_models._fetch_running = False
         config.library._set(downloading=False, error=False, message="", received=0, total=0, models=[], jobs=[])
         try:
-            with patch("neuralcomic.runtime_models._by_id", side_effect=by_id), \
-                 patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True), \
-                 patch.object(config.library, "download_model_files", side_effect=slow):
+            with (
+                patch("neuralcomic.runtime_models._by_id", side_effect=by_id),
+                patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True),
+                patch.object(config.library, "download_model_files", side_effect=slow),
+            ):
                 runtime_models.start_downloads([("text", "one")])
                 self.assertTrue(first.wait(3))
                 runtime_models.start_downloads([("image", "two")])
@@ -639,11 +681,21 @@ class ModelConfigTests(unittest.TestCase):
             return None
 
         one = SimpleNamespace(
-            id="one", role="text", name="One", engine="sd", present=False, downloadable=True,
+            id="one",
+            role="text",
+            name="One",
+            engine="sd",
+            present=False,
+            downloadable=True,
             missing_files=lambda: [],
         )
         two = SimpleNamespace(
-            id="two", role="image", name="Two", engine="sd", present=False, downloadable=True,
+            id="two",
+            role="image",
+            name="Two",
+            engine="sd",
+            present=False,
+            downloadable=True,
             missing_files=lambda: [],
         )
 
@@ -660,10 +712,12 @@ class ModelConfigTests(unittest.TestCase):
         runtime_models._fetch_running = False
         config.library._set(downloading=False, error=False, message="", received=0, total=0, models=[], jobs=[])
         try:
-            with patch("neuralcomic.runtime_models._by_id", side_effect=by_id), \
-                 patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True), \
-                 patch("neuralcomic.runtime_models.select") as chosen, \
-                 patch.object(config.library, "download_model_files", side_effect=slow):
+            with (
+                patch("neuralcomic.runtime_models._by_id", side_effect=by_id),
+                patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True),
+                patch("neuralcomic.runtime_models.select") as chosen,
+                patch.object(config.library, "download_model_files", side_effect=slow),
+            ):
                 runtime_models.start_downloads([("text", "one", "gpu"), ("image", "two", "hybrid")])
                 self.assertTrue(first.wait(3))
                 release.set()
@@ -690,11 +744,21 @@ class ModelConfigTests(unittest.TestCase):
 
     def test_a_model_already_on_disk_is_selected_with_the_one_still_downloading(self):
         one = SimpleNamespace(
-            id="one", role="image", name="One", engine="sd", present=True, downloadable=True,
+            id="one",
+            role="image",
+            name="One",
+            engine="sd",
+            present=True,
+            downloadable=True,
             missing_files=lambda: [],
         )
         two = SimpleNamespace(
-            id="two", role="music", name="Two", engine="sd", present=False, downloadable=True,
+            id="two",
+            role="music",
+            name="Two",
+            engine="sd",
+            present=False,
+            downloadable=True,
             missing_files=lambda: [],
         )
 
@@ -711,16 +775,20 @@ class ModelConfigTests(unittest.TestCase):
         runtime_models._fetch_running = False
         config.library._set(downloading=False, error=False, message="", received=0, total=0, models=[], jobs=[])
         try:
-            with patch("neuralcomic.runtime_models._by_id", side_effect=by_id), \
-                 patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True), \
-                 patch("neuralcomic.runtime_models.select") as chosen, \
-                 patch.object(config.library, "download_model_files", return_value=None):
+            with (
+                patch("neuralcomic.runtime_models._by_id", side_effect=by_id),
+                patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True),
+                patch("neuralcomic.runtime_models.select") as chosen,
+                patch.object(config.library, "download_model_files", return_value=None),
+            ):
                 runtime_models.start_downloads([("image", "one", "gpu"), ("music", "two", "cpu")])
                 chosen.assert_any_call("image", "one", "gpu")
                 quiet = threading.Event()
                 for _ in range(40):
                     status = config.library.status()
-                    if not status["downloading"] and any(call.args == ("music", "two", "cpu") for call in chosen.call_args_list):
+                    if not status["downloading"] and any(
+                        call.args == ("music", "two", "cpu") for call in chosen.call_args_list
+                    ):
                         break
                     quiet.wait(0.05)
                 self.assertIn(("music", "two", "cpu"), [call.args for call in chosen.call_args_list])
@@ -749,11 +817,21 @@ class ModelConfigTests(unittest.TestCase):
             return None
 
         one = SimpleNamespace(
-            id="one", role="text", name="One", engine="sd", present=False, downloadable=True,
+            id="one",
+            role="text",
+            name="One",
+            engine="sd",
+            present=False,
+            downloadable=True,
             missing_files=lambda: [],
         )
         two = SimpleNamespace(
-            id="two", role="image", name="Two", engine="sd", present=False, downloadable=True,
+            id="two",
+            role="image",
+            name="Two",
+            engine="sd",
+            present=False,
+            downloadable=True,
             missing_files=lambda: [],
         )
 
@@ -770,9 +848,11 @@ class ModelConfigTests(unittest.TestCase):
         runtime_models._fetch_running = False
         config.library._set(downloading=False, error=False, message="", received=0, total=0, models=[], jobs=[])
         try:
-            with patch("neuralcomic.runtime_models._by_id", side_effect=by_id), \
-                 patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True), \
-                 patch.object(config.library, "download_model_files", side_effect=slow):
+            with (
+                patch("neuralcomic.runtime_models._by_id", side_effect=by_id),
+                patch("neuralcomic.runtime_models._ensure_remote_sizes", return_value=True),
+                patch.object(config.library, "download_model_files", side_effect=slow),
+            ):
                 runtime_models.start_downloads([("text", "one")])
                 self.assertTrue(first.wait(3))
                 runtime_models.start_downloads([("image", "two")])
@@ -874,14 +954,16 @@ class ModelConfigTests(unittest.TestCase):
         from neuralcomic import models
 
         oid = "ab" * 32
-        body = [{
-            "type": "file",
-            "path": "model.gguf",
-            "size": 10,
-            "oid": "cd" * 20,
-            "lfs": {"oid": oid, "size": 10},
-            "xetHash": "ef" * 32,
-        }]
+        body = [
+            {
+                "type": "file",
+                "path": "model.gguf",
+                "size": 10,
+                "oid": "cd" * 20,
+                "lfs": {"oid": oid, "size": 10},
+                "xetHash": "ef" * 32,
+            }
+        ]
 
         class Response:
             def raise_for_status(self):
@@ -909,9 +991,7 @@ class ModelConfigTests(unittest.TestCase):
 
         models._gh_digests.clear()
         with patch("neuralcomic.models.httpx.get", return_value=Response()):
-            found = models._published_sha256(
-                "https://github.com/ggml-org/llama.cpp/releases/download/b12125/tool.zip"
-            )
+            found = models._published_sha256("https://github.com/ggml-org/llama.cpp/releases/download/b12125/tool.zip")
         self.assertEqual(found, digest)
         self.assertEqual(models._published_sha256("https://example.com/tool.zip"), "")
         models._gh_digests.clear()
@@ -946,6 +1026,83 @@ class ModelConfigTests(unittest.TestCase):
             self.assertGreater(partial.stat().st_size, 0)
             self.assertLess(partial.stat().st_size, len(body))
 
+    def test_refused_resume_needs_matching_size_or_restarts_without_range(self):
+        ranges = []
+        for value in ("", "not a range", "bytes */2", "bytes */200"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "tool.zip"
+                dest.with_suffix(".zip.part").write_bytes(b"partial")
+                ranges.clear()
+
+                def send(request, content_range=value):
+                    ranges.append(request.headers.get("range"))
+                    if len(ranges) == 1:
+                        return httpx.Response(416, headers={"content-range": content_range})
+                    return httpx.Response(200, content=b"fresh download")
+
+                with httpx.Client(transport=httpx.MockTransport(send)) as client:
+                    download_file("https://example.com/tool.zip", dest, client=client)
+                self.assertEqual(ranges, ["bytes=7-", None])
+                self.assertEqual(dest.read_bytes(), b"fresh download")
+
+    def test_resume_at_confirmed_eof_still_checks_the_digest(self):
+        def send(request):
+            self.assertEqual(request.headers["range"], "bytes=8-")
+            return httpx.Response(416, headers={"content-range": "bytes */8"})
+
+        with tempfile.TemporaryDirectory() as tmp, httpx.Client(transport=httpx.MockTransport(send)) as client:
+            dest = Path(tmp) / "tool.zip"
+            partial = dest.with_suffix(".zip.part")
+            digest = hashlib.sha256(b"complete").hexdigest()
+            partial.write_bytes(b"complete")
+            download_file("https://example.com/tool.zip", dest, client=client, sha256=digest)
+            self.assertEqual(dest.read_bytes(), b"complete")
+            partial.write_bytes(b"bad data")
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                download_file("https://example.com/tool.zip", dest, client=client, sha256=digest)
+            self.assertFalse(partial.exists())
+            self.assertEqual(dest.read_bytes(), b"complete")
+
+    def test_failed_full_retry_keeps_the_partial_and_stops(self):
+        requests = []
+
+        def refuse(request):
+            requests.append(request.headers.get("range"))
+            return httpx.Response(416)
+
+        with tempfile.TemporaryDirectory() as tmp, httpx.Client(transport=httpx.MockTransport(refuse)) as client:
+            dest = Path(tmp) / "tool.zip"
+            partial = dest.with_suffix(".zip.part")
+            partial.write_bytes(b"partial")
+            with self.assertRaises(httpx.HTTPStatusError):
+                download_file("https://example.com/tool.zip", dest, client=client)
+            self.assertEqual(requests, ["bytes=7-", None])
+            self.assertEqual(partial.read_bytes(), b"partial")
+            self.assertFalse(dest.exists())
+
+    def test_resume_appends_only_the_requested_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "tool.zip"
+            partial = dest.with_suffix(".zip.part")
+            partial.write_bytes(b"abc")
+
+            def wrong(request):
+                return httpx.Response(206, content=b"abc", headers={"content-range": "bytes 0-2/6"})
+
+            with httpx.Client(transport=httpx.MockTransport(wrong)) as client:
+                with self.assertRaisesRegex(RuntimeError, "different byte range"):
+                    download_file("https://example.com/tool.zip", dest, client=client)
+            self.assertEqual(partial.read_bytes(), b"abc")
+
+            def right(request):
+                self.assertEqual(request.headers["range"], "bytes=3-")
+                return httpx.Response(206, content=b"def", headers={"content-range": "bytes 3-5/6"})
+
+            with httpx.Client(transport=httpx.MockTransport(right)) as client:
+                digest = hashlib.sha256(b"abcdef").hexdigest()
+                download_file("https://example.com/tool.zip", dest, client=client, sha256=digest)
+            self.assertEqual(dest.read_bytes(), b"abcdef")
+
     def test_a_large_download_fetches_several_ranges(self):
         from neuralcomic import models
 
@@ -965,7 +1122,7 @@ class ModelConfigTests(unittest.TestCase):
                     )
                 start_text, end_text = header.split("=", 1)[1].split("-", 1)
                 start, end = int(start_text), int(end_text)
-                chunk = body[start:end + 1]
+                chunk = body[start : end + 1]
                 return httpx.Response(
                     206,
                     content=chunk,
@@ -977,10 +1134,12 @@ class ModelConfigTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "model.gguf"
-            with patch.object(models, "_PARALLEL_MIN", len(body)), \
-                 patch.object(models, "_PARALLEL_PIECE", 8), \
-                 patch.object(models, "_PARALLEL_WORKERS", 4), \
-                 httpx.Client(transport=httpx.MockTransport(send)) as client:
+            with (
+                patch.object(models, "_PARALLEL_MIN", len(body)),
+                patch.object(models, "_PARALLEL_PIECE", 8),
+                patch.object(models, "_PARALLEL_WORKERS", 4),
+                httpx.Client(transport=httpx.MockTransport(send)) as client,
+            ):
                 download_file("https://huggingface.co/owner/name/resolve/main/model.gguf", dest, client=client)
             self.assertEqual(dest.read_bytes(), body)
             self.assertEqual(seen[0], None)
@@ -1008,7 +1167,7 @@ class ModelConfigTests(unittest.TestCase):
                     )
                 start_text, end_text = header.split("=", 1)[1].split("-", 1)
                 start, end = int(start_text), int(end_text)
-                chunk = body[start:end + 1]
+                chunk = body[start : end + 1]
                 return httpx.Response(
                     206,
                     content=chunk,
@@ -1021,9 +1180,11 @@ class ModelConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "model.gguf"
             folder = dest.with_name(dest.name + ".parts")
-            with patch.object(models, "_PARALLEL_MIN", len(body)), \
-                 patch.object(models, "_PARALLEL_PIECE", 8), \
-                 patch.object(models, "_PARALLEL_WORKERS", 4):
+            with (
+                patch.object(models, "_PARALLEL_MIN", len(body)),
+                patch.object(models, "_PARALLEL_PIECE", 8),
+                patch.object(models, "_PARALLEL_WORKERS", 4),
+            ):
                 folder.mkdir()
                 (folder / "meta.json").write_text(json.dumps({"total": len(body), "piece": 8}), encoding="utf-8")
                 (folder / "00000").write_bytes(body[:8])
@@ -1060,7 +1221,6 @@ class ModelConfigTests(unittest.TestCase):
                 download_file("https://huggingface.co/owner/name/resolve/main/model.gguf", dest, client=client)
             self.assertEqual(dest.read_bytes(), body)
             self.assertEqual(seen, [None])
-
 
     def test_a_huggingface_file_uses_the_hub_client(self):
         from neuralcomic.models import DownloadCancelled
@@ -1099,7 +1259,9 @@ class ModelConfigTests(unittest.TestCase):
             self.assertEqual(seen["library"], "neuralcomic")
             self.assertIn((len(body), len(body)), progress)
 
-            def stop_download(repo_id, filename, *, revision, local_dir, token, tqdm_class, library_name, library_version):
+            def stop_download(
+                repo_id, filename, *, revision, local_dir, token, tqdm_class, library_name, library_version
+            ):
                 bar = tqdm_class(total=10)
                 bar.update(1)
                 bar.update(1)
@@ -1130,10 +1292,13 @@ class ModelConfigTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "tool.gguf"
-            with patch("huggingface_hub.hf_hub_download", side_effect=AssertionError("hub")), \
-                 httpx.Client(transport=httpx.MockTransport(send)) as client:
+            with (
+                patch("huggingface_hub.hf_hub_download", side_effect=AssertionError("hub")),
+                httpx.Client(transport=httpx.MockTransport(send)) as client,
+            ):
                 download_file("https://example.com/tool.gguf", dest, client=client)
             self.assertEqual(dest.read_bytes(), body)
+
 
 class FolderFileTests(unittest.TestCase):
     def test_a_missing_note_is_copied_and_an_existing_one_stays(self):
@@ -1157,28 +1322,30 @@ class FolderFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "models.json").write_text(
-                json.dumps({
-                    "models": [
-                        {
-                            "source": "hf",
-                            "target": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF@5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ1_M.gguf",
-                            "comment": "Quick, with strong scenes",
-                            "draft": 2,
-                        },
-                        {
-                            "source": "hf",
-                            "target": "tiiuae/Falcon-H1-0.5B-Instruct-GGUF@9bf0c2d4391cf4850aa62bfee1d8fe71afba8be2/Falcon-H1-0.5B-Instruct-Q4_K_M.gguf",
-                            "comment": "Very fast, plain scattered scenes",
-                            "temperature": 0.3,
-                            "remind": True,
-                        },
-                        {
-                            "source": "hf",
-                            "target": "someone/Extra-GGUF@abc/extra-Q4_K_M.gguf",
-                            "comment": "A model I added",
-                        },
-                    ]
-                }),
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "source": "hf",
+                                "target": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF@5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ1_M.gguf",
+                                "comment": "Quick, with strong scenes",
+                                "draft": 2,
+                            },
+                            {
+                                "source": "hf",
+                                "target": "tiiuae/Falcon-H1-0.5B-Instruct-GGUF@9bf0c2d4391cf4850aa62bfee1d8fe71afba8be2/Falcon-H1-0.5B-Instruct-Q4_K_M.gguf",
+                                "comment": "Very fast, plain scattered scenes",
+                                "temperature": 0.3,
+                                "remind": True,
+                            },
+                            {
+                                "source": "hf",
+                                "target": "someone/Extra-GGUF@abc/extra-Q4_K_M.gguf",
+                                "comment": "A model I added",
+                            },
+                        ]
+                    }
+                ),
                 encoding="utf-8",
             )
             ModelLibrary(root).sync_shipped(config.MODEL_CATALOG)
@@ -1202,8 +1369,16 @@ class FolderFileTests(unittest.TestCase):
             self.assertEqual(aio["cfg"], 1)
             self.assertFalse(aio["reuse"])
             self.assertEqual(
-                [row["comment"] for row in rows if row.get("comment") and "35B" not in row["target"] and "extra" not in row["target"]],
-                [row["comment"] for row in config.MODEL_CATALOG if row.get("comment") and "35B" not in str(row["target"])],
+                [
+                    row["comment"]
+                    for row in rows
+                    if row.get("comment") and "35B" not in row["target"] and "extra" not in row["target"]
+                ],
+                [
+                    row["comment"]
+                    for row in config.MODEL_CATALOG
+                    if row.get("comment") and "35B" not in str(row["target"])
+                ],
             )
 
     def test_a_new_model_keeps_its_published_name(self):
@@ -1211,16 +1386,27 @@ class FolderFileTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            models = parse_catalog({
-                "models": [
-                    {"source": "hf", "target": "Someone/Odd-Thing@abc/odd-Q4_K_M.gguf"},
-                    {"source": "hf", "target": "Other/Thing@abc/model.safetensors"},
-                    {"source": "hf", "target": "MiniT2I/MiniT2I@abc/minit2i-b-16/transformer/diffusion_pytorch_model.safetensors"},
-                ]
-            }, root)
-            named = parse_catalog({
-                "models": [{"source": "hf", "target": "Someone/Odd-Thing@abc/odd-Q4_K_M.gguf", "name": "My odd model"}]
-            }, root)
+            models = parse_catalog(
+                {
+                    "models": [
+                        {"source": "hf", "target": "Someone/Odd-Thing@abc/odd-Q4_K_M.gguf"},
+                        {"source": "hf", "target": "Other/Thing@abc/model.safetensors"},
+                        {
+                            "source": "hf",
+                            "target": "MiniT2I/MiniT2I@abc/minit2i-b-16/transformer/diffusion_pytorch_model.safetensors",
+                        },
+                    ]
+                },
+                root,
+            )
+            named = parse_catalog(
+                {
+                    "models": [
+                        {"source": "hf", "target": "Someone/Odd-Thing@abc/odd-Q4_K_M.gguf", "name": "My odd model"}
+                    ]
+                },
+                root,
+            )
         by_id = {item.id: item for item in models}
         odd = by_id["odd-q4-k-m"]
         self.assertEqual(odd.files[0].path.name, "odd-Q4_K_M.gguf")

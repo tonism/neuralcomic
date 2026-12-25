@@ -22,19 +22,10 @@ log = logging.getLogger("neuralcomic")
 _instance = None
 
 
-def _serve() -> None:
-    uvicorn.run(
-        "neuralcomic.server:app",
-        host=config.HOST,
-        port=config.PORT,
-        log_level="warning",
-    )
-
-
-def _wait_until_ready() -> None:
+def _wait_until_ready(worker: threading.Thread) -> None:
     url = f"http://{config.HOST}:{config.PORT}/api/health"
-    deadline = time.time() + 20
-    while time.time() < deadline:
+    deadline = time.monotonic() + 20
+    while worker.is_alive() and time.monotonic() < deadline:
         try:
             with urllib.request.urlopen(url, timeout=1) as response:
                 if response.status == 200:
@@ -58,6 +49,8 @@ def _acquire_instance() -> bool:
     if os.name != "nt":
         return True
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     handle = kernel32.CreateMutexW(None, True, "Local\\NeuralComic.single")
     if not handle:
         return True
@@ -87,9 +80,8 @@ def _identify_app() -> None:
 
 def main() -> None:
     _identify_app()
+    config.ROOT.mkdir(parents=True, exist_ok=True)
     config.configure_logging()
-    config.SAVES.mkdir(parents=True, exist_ok=True)
-    config.ensure_folder_files()
     if not _acquire_instance():
         _fail("Neural Comic is already running.")
         return
@@ -100,16 +92,30 @@ def main() -> None:
         _fail("Neural Comic needs the Microsoft WebView2 runtime. Install it, then start the game again.")
         return
 
+    server_only = "--server" in sys.argv
+    # The windowed executable has no stdout/stderr. Use our rotating file
+    # handler for the server too, including startup and shutdown failures.
+    server = uvicorn.Server(
+        uvicorn.Config(
+            "neuralcomic.server:app",
+            host=config.HOST,
+            port=config.PORT,
+            log_level="info" if server_only else "warning",
+            log_config=None,
+        )
+    )
+    worker = None
     try:
-        if "--server" in sys.argv:
-            uvicorn.run("neuralcomic.server:app", host=config.HOST, port=config.PORT, log_level="info")
+        if server_only:
+            server.run()
             return
 
         import webview
 
-        threading.Thread(target=_serve, name="neuralcomic-server", daemon=True).start()
+        worker = threading.Thread(target=server.run, name="neuralcomic-server", daemon=True)
+        worker.start()
         try:
-            _wait_until_ready()
+            _wait_until_ready(worker)
         except RuntimeError as exc:
             _fail(str(exc))
             return
@@ -125,7 +131,10 @@ def main() -> None:
         )
         webview.start(icon=str(config.icon_path()))
     finally:
+        server.should_exit = True
         pipeline.shutdown()
+        if worker is not None:
+            worker.join(timeout=5)
 
 
 if __name__ == "__main__":

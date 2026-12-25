@@ -2,8 +2,9 @@ Neural Comic downloads third-party programs and model weights when a player
 needs them. Their licenses stay with them.
 
 Runtimes
-The first launch downloads these Windows builds into the vendor folder.
-The exact builds are tools.json, beside this file.
+The first launch downloads the story and page tools into the vendor folder.
+Voice and music runtimes are downloaded when chosen. The exact builds
+are in tools.json, beside this file.
 
 - llama.cpp (MIT) — https://github.com/ggml-org/llama.cpp
   CUDA 12.4. The story model runs in this program.
@@ -23,7 +24,8 @@ The exact builds are tools.json, beside this file.
   and stable-diffusion.cpp Windows CUDA builds
 - Python (PSF License). The game exe contains the Python that shows the
   window. A second copy, embeddable Python 3.12.10, is installed into
-  vendor\python only when a player downloads the Chatterbox voice.
+  vendor\python for Chatterbox and VoxCPM2, and vendor\music-python
+  for the full-size ACE-Step models.
 - huggingface_hub and hf_xet (Apache-2.0). A model file from Hugging Face
   is fetched by this client. When the repo stores that file in Xet, the
   download uses Xet. https://github.com/huggingface/huggingface_hub
@@ -38,7 +40,7 @@ Each weight keeps the license of its publisher.
 
 - Supertonic 3 (OpenRAIL-M) — https://huggingface.co/Supertone/supertonic-3
   The int8 pack published by sherpa-onnx as
-  sherpa-onnx-supertonic-3-tts-int8-2026-05-11. Arrives on first launch.
+  sherpa-onnx-supertonic-3-tts-int8-2026-05-11. Downloaded when chosen.
   The fast voice, speaker M5.
 - ACE-Step 1.5 (MIT) — https://github.com/ace-step/ACE-Step-1.5
   Weights from https://huggingface.co/ACE-Step/Ace-Step1.5
@@ -65,7 +67,7 @@ Each weight keeps the license of its publisher.
   Weights from https://huggingface.co/openbmb/VoxCPM2
   Downloaded when a player chooses it. The voxcpm package is installed
   into the same voice Python, without replacing that Python's torch.
-  It copies the same Supertonic M5 recording.
+  It can reuse a short clip of the story's earlier narration.
 - Story and page models are the other entries in models.json. They are
   fetched from Hugging Face at the revision named there. The files stay
   under vendor\models.

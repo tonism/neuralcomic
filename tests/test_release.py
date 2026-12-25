@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from neuralcomic import config, pipeline, server, session_store
+from neuralcomic import config, pipeline, scene_media, server, session_store
 from neuralcomic.director import apply_state, store_summary
 from neuralcomic.engines import proc
 from neuralcomic.engines.image import (
@@ -46,46 +46,52 @@ class SceneReadyTests(unittest.TestCase):
 class SkipFlagTests(unittest.TestCase):
     def test_a_player_skip_stays_skipped_when_the_model_is_still_chosen(self):
         panel = {"skip_audio": True}
-        self.assertTrue(pipeline.piece_skipped(panel, "skip_audio", False))
-        self.assertFalse(pipeline.piece_skipped(panel, "skip_music", False))
-        self.assertTrue(pipeline.piece_skipped({}, "skip_audio", True))
+        self.assertTrue(scene_media.piece_skipped(panel, "skip_audio", False))
+        self.assertFalse(scene_media.piece_skipped(panel, "skip_music", False))
+        self.assertTrue(scene_media.piece_skipped({}, "skip_audio", True))
 
     def test_skipping_narration_leaves_that_piece_out_of_the_scene(self):
         panel = {"image": "s0/p0.png", "skip_audio": True}
-        self.assertTrue(pipeline.piece_skipped(panel, "skip_audio", False))
-        self.assertFalse(pipeline.piece_skipped(panel, "skip_image", False))
+        self.assertTrue(scene_media.piece_skipped(panel, "skip_audio", False))
+        self.assertFalse(scene_media.piece_skipped(panel, "skip_image", False))
 
     def test_the_loop_is_the_phase_after_the_page_and_the_narration(self):
-        steps = pipeline.phase_work(page=True, narration=True, music=True, music_on_card=True)
+        steps = scene_media.phase_work(page=True, narration=True, music=True, music_on_card=True)
         self.assertEqual(steps, [("draw", ["page", "narration"]), ("score", ["music"])])
-        skipped = pipeline.phase_work(page=True, narration=False, music=True, music_on_card=True)
+        skipped = scene_media.phase_work(page=True, narration=False, music=True, music_on_card=True)
         self.assertEqual(skipped, [("draw", ["page"]), ("score", ["music"])])
-        shared = pipeline.phase_work(page=True, narration=True, music=True, music_on_card=False)
+        shared = scene_media.phase_work(page=True, narration=True, music=True, music_on_card=False)
         self.assertEqual(shared, [("draw", ["page", "narration", "music"])])
+        sequenced = scene_media.phase_work(
+            page=True, narration=True, music=True, music_on_card=True, narration_after_page=True
+        )
+        self.assertEqual(sequenced, [("draw", ["page"]), ("speak", ["narration"]), ("score", ["music"])])
+        retry = scene_media.phase_work(
+            page=False, narration=True, music=True, music_on_card=True, narration_after_page=True
+        )
+        self.assertEqual(retry, [("draw", ["narration"]), ("score", ["music"])])
 
 
 class MusicDueTests(unittest.TestCase):
     def test_a_saved_page_still_owes_its_loop(self):
-        session = {"scenes": [{"panels": [{"image": "s0/p0.png", "audio": "s0/p0.wav"}]}]}
+        from unittest.mock import patch
 
-        class Choice:
-            engine = "acestep"
-            id = "ace-step-xl"
-
-        active = pipeline.runtime_models.active
-        ready = pipeline.music_engine.music_program_ready
-        pipeline.runtime_models.active = lambda role: Choice()
-        pipeline.music_engine.music_program_ready = lambda model_id: True
-        try:
-            self.assertTrue(pipeline._music_still_due(session, 0))
-            session["scenes"][0]["panels"][0]["music"] = "s0/music.wav"
-            self.assertFalse(pipeline._music_still_due(session, 0))
-            session["scenes"][0]["panels"][0].pop("music")
-            session["scenes"][0]["panels"][0]["skip_music"] = True
-            self.assertFalse(pipeline._music_still_due(session, 0))
-        finally:
-            pipeline.runtime_models.active = active
-            pipeline.music_engine.music_program_ready = ready
+        panel = {"image": "s0/p0.png", "audio": "s0/p0.wav"}
+        session = {"id": "a" * 32, "scenes": [{"panels": [panel]}]}
+        with (
+            patch.object(scene_media.runtime_models, "active") as active,
+            patch.object(scene_media.music_engine, "music_program_ready", return_value=True),
+            patch.object(scene_media.speech_engine, "audio_ready", return_value=True) as ready,
+        ):
+            active.return_value.engine = "acestep"
+            self.assertTrue(scene_media.music_still_due(session, 0))
+            panel["music"] = "s0/music.wav"
+            self.assertFalse(scene_media.music_still_due(session, 0))
+            ready.return_value = False
+            self.assertTrue(scene_media.music_still_due(session, 0))
+            panel.pop("music")
+            panel["skip_music"] = True
+            self.assertFalse(scene_media.music_still_due(session, 0))
 
 
 class SummaryTests(unittest.TestCase):
@@ -326,35 +332,35 @@ class MediaFileTests(unittest.TestCase):
 
     def test_parallel_status_names_both_jobs(self):
         self.assertEqual(
-            pipeline._media_detail(True, True, done=False),
+            scene_media._media_detail(True, True, done=False),
             "Drawing the page and recording the narration",
         )
         self.assertEqual(
-            pipeline._media_detail(True, False, done=False),
+            scene_media._media_detail(True, False, done=False),
             "Drawing the page",
         )
         self.assertEqual(
-            pipeline._media_detail(False, True, done=True),
+            scene_media._media_detail(False, True, done=True),
             "The narration is ready",
         )
         self.assertEqual(
-            pipeline._media_detail(True, True, True, done=False),
+            scene_media._media_detail(True, True, True, done=False),
             "Drawing the page, recording the narration, and composing the music",
         )
         self.assertEqual(
-            pipeline._media_detail(False, False, True, done=False),
+            scene_media._media_detail(False, False, True, done=False),
             "Composing the music",
         )
         self.assertEqual(
-            pipeline._catchup_detail(False, False, True, True, True, False),
+            scene_media._catchup_detail({"music"}),
             "The scene is open. The music is still being composed.",
         )
-        tracks = pipeline.catchup_tracks(page=(900.0, 20.0), narration=(1000.0, 12.0), music=(1004.0, 0.4))
+        tracks = scene_media.catchup_tracks(page=(900.0, 20.0), narration=(1000.0, 12.0), music=(1004.0, 0.4))
         self.assertEqual(tracks["page"], {"started": 900.0, "expected_seconds": 20.0})
         self.assertEqual(tracks["narration"], {"started": 1000.0, "expected_seconds": 12.0})
         self.assertIsNone(tracks["music"]["expected_seconds"])
         self.assertEqual(tracks["music"]["started"], 1004.0)
-        self.assertEqual(pipeline.catchup_tracks(page=None, narration=None, music=None), {})
+        self.assertEqual(scene_media.catchup_tracks(page=None, narration=None, music=None), {})
 
     def test_a_new_action_drops_the_catchup_and_then_clears_it(self):
         pipeline._arm_background(12)
@@ -508,8 +514,13 @@ class InstantVoiceTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "p0.wav"
-            with patch("neuralcomic.engines.speech.runtime_models.active", return_value=type("Choice", (), {"id": "espeak"})()), \
-                 patch("neuralcomic.engines.speech.config.espeak_dir", return_value=None):
+            with (
+                patch(
+                    "neuralcomic.engines.speech.runtime_models.active",
+                    return_value=type("Choice", (), {"id": "espeak"})(),
+                ),
+                patch("neuralcomic.engines.speech.config.espeak_dir", return_value=None),
+            ):
                 with self.assertRaisesRegex(RuntimeError, "not installed"):
                     _synthesize_espeak("Hello.", output)
 
@@ -526,11 +537,16 @@ class InstantVoiceTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            with patch("neuralcomic.engines.speech.runtime_models.active", return_value=type("Choice", (), {"id": "supertonic"})()), \
-                 patch("neuralcomic.engines.speech.config.tts_exe", return_value=root / "sherpa.exe"), \
-                 patch("neuralcomic.engines.speech.config.supertonic_dir", return_value=root / "voice"), \
-                 patch("neuralcomic.engines.speech.proc.run", side_effect=run), \
-                 patch("neuralcomic.engines.speech.timings.remember_load"):
+            with (
+                patch(
+                    "neuralcomic.engines.speech.runtime_models.active",
+                    return_value=type("Choice", (), {"id": "supertonic"})(),
+                ),
+                patch("neuralcomic.engines.speech.config.tts_exe", return_value=root / "sherpa.exe"),
+                patch("neuralcomic.engines.speech.config.supertonic_dir", return_value=root / "voice"),
+                patch("neuralcomic.engines.speech.proc.run", side_effect=run),
+                patch("neuralcomic.engines.speech.timings.remember_load"),
+            ):
                 _synthesize_supertonic("Hello.", root / "p0.wav")
         self.assertIn("--speed=1.1", seen["args"])
 
@@ -551,8 +567,6 @@ class InstantVoiceTests(unittest.TestCase):
         import wave
         from unittest.mock import patch
 
-        from neuralcomic import pipeline
-
         def write_wav(path: Path, seconds: float) -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
             with wave.open(str(path), "wb") as handle:
@@ -571,14 +585,14 @@ class InstantVoiceTests(unittest.TestCase):
                 "id": "a" * 32,
                 "scenes": [{"prose": "The road is empty."}, {"prose": "The door was shut."}],
             }
-            with patch("neuralcomic.pipeline.session_store.directory", return_value=root):
-                self.assertIsNone(pipeline._stored_narrator(session))
-                self.assertIsNone(pipeline._heard_narrator(session))
+            with patch.object(session_store, "directory", return_value=root):
+                self.assertIsNone(scene_media._stored_narrator(session))
+                self.assertIsNone(scene_media._heard_narrator(session))
                 write_wav(root / "s0" / "p0.wav", 20)
-                heard = pipeline._heard_narrator(session)
+                heard = scene_media._heard_narrator(session)
                 self.assertEqual(heard[1], "The road is empty.")
-                pipeline._remember_narrator(session, heard[0], heard[1])
-                stored = pipeline._stored_narrator(session)
+                scene_media._remember_narrator(session, heard[0])
+                stored = scene_media._stored_narrator(session)
                 self.assertEqual(stored[0], root / "narrator.wav")
                 self.assertEqual(stored[1], "")
                 self.assertAlmostEqual(seconds(root / "narrator.wav"), 12, delta=0.05)

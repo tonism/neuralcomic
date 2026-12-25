@@ -219,6 +219,23 @@ class PhasePlanTests(unittest.TestCase):
         )
         self.assertEqual(plan["moments"], [{"id": "write", "roles": ["text"], "over": True}])
 
+    def test_narration_takes_its_own_phase_when_it_does_not_fit_beside_the_page(self):
+        plan = plan_phases(
+            {
+                "text": (2 * GB, 2 * GB, 3.5, False),
+                "image": (5 * GB, 5 * GB, 59, False),
+                "voice": (4 * GB, 4 * GB, 10, False),
+                "music": None,
+            },
+            usable_commit=40 * GB,
+            usable_vram=6 * GB,
+            total_vram=6 * GB,
+        )
+        self.assertTrue(plan["voice_after_page"])
+        by_id = {item["id"]: item["roles"] for item in plan["moments"]}
+        self.assertEqual(by_id["draw"], ["image"])
+        self.assertEqual(by_id["speak"], ["voice"])
+
 
 class MonitorTests(unittest.TestCase):
     def test_one_tight_sample_does_not_stop_a_model(self):

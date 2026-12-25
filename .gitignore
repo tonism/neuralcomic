@@ -6,6 +6,8 @@ NeuralComic.exe
 __pycache__/
 *.pyc
 .venv/
+.ruff_cache/
+.pytest_cache/
 *.log
 *.log.*
 runtime-models.json

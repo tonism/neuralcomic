@@ -92,7 +92,9 @@ class InstallTests(unittest.TestCase):
             self.assertIn(voice["package"], joined[5])
             pth = (vendor / "python" / "python312._pth").read_text(encoding="ascii")
             self.assertEqual(pth, "python312.zip\n.\nLib\\site-packages\nimport site\n")
-            self.assertEqual((vendor / "python" / "chatterbox-tool.txt").read_text(encoding="ascii").strip(), tool_stamp())
+            self.assertEqual(
+                (vendor / "python" / "chatterbox-tool.txt").read_text(encoding="ascii").strip(), tool_stamp()
+            )
             self.assertTrue(any(label == "Installing voice tool" for label, _received, _total in progress))
             again = list(fetches)
             install_runtime(vendor, fetch=fetch, command=command, on_progress=lambda *item: progress.append(item))
@@ -130,18 +132,30 @@ class DownloadOrderTests(unittest.TestCase):
     def test_a_missing_tool_is_installed_before_the_weights(self):
         option = SimpleNamespace(engine="chatterbox", role="voice", id="chatterbox", name="Chatterbox Turbo")
         order = []
-        with patch("neuralcomic.runtime_models.chatterbox_tool_ready", return_value=False), \
-             patch("neuralcomic.chatterbox_setup.install_runtime", side_effect=lambda *args, **kwargs: order.append("tool")), \
-             patch.object(config.library, "download_model_files", side_effect=lambda *args, **kwargs: order.append("weights")):
+        with (
+            patch("neuralcomic.runtime_models.chatterbox_tool_ready", return_value=False),
+            patch(
+                "neuralcomic.chatterbox_setup.install_runtime", side_effect=lambda *args, **kwargs: order.append("tool")
+            ),
+            patch.object(
+                config.library, "download_model_files", side_effect=lambda *args, **kwargs: order.append("weights")
+            ),
+        ):
             runtime_models.run_model_download(option)
         self.assertEqual(order, ["tool", "weights"])
 
     def test_a_ready_tool_leaves_the_weights_to_download_alone(self):
         option = SimpleNamespace(engine="chatterbox", role="voice", id="chatterbox", name="Chatterbox Turbo")
         order = []
-        with patch("neuralcomic.runtime_models.chatterbox_tool_ready", return_value=True), \
-             patch("neuralcomic.chatterbox_setup.install_runtime", side_effect=lambda *args, **kwargs: order.append("tool")), \
-             patch.object(config.library, "download_model_files", side_effect=lambda *args, **kwargs: order.append("weights")):
+        with (
+            patch("neuralcomic.runtime_models.chatterbox_tool_ready", return_value=True),
+            patch(
+                "neuralcomic.chatterbox_setup.install_runtime", side_effect=lambda *args, **kwargs: order.append("tool")
+            ),
+            patch.object(
+                config.library, "download_model_files", side_effect=lambda *args, **kwargs: order.append("weights")
+            ),
+        ):
             runtime_models.run_model_download(option)
         self.assertEqual(order, ["weights"])
 
@@ -175,9 +189,11 @@ class DownloadOrderTests(unittest.TestCase):
 
         config.library._set(downloading=True, error=False, message="", received=0, total=0)
         try:
-            with patch("neuralcomic.runtime_models.chatterbox_tool_ready", return_value=False), \
-                 patch("neuralcomic.chatterbox_setup.install_runtime", side_effect=boom), \
-                 patch.object(config.library, "download_model_files", side_effect=AssertionError("weights")):
+            with (
+                patch("neuralcomic.runtime_models.chatterbox_tool_ready", return_value=False),
+                patch("neuralcomic.chatterbox_setup.install_runtime", side_effect=boom),
+                patch.object(config.library, "download_model_files", side_effect=AssertionError("weights")),
+            ):
                 runtime_models.run_model_download(option)
             status = config.library.status()
             self.assertFalse(status["downloading"])

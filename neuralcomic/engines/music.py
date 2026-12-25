@@ -1,6 +1,6 @@
 """One looping underscore for a scene.
 
-The writer picks hold, lean, or break. hold copies the loop already playing.
+The writer picks hold, lean, or break. hold moves the loop already playing.
 A loop that has already lasted five scenes becomes a lean on its own.
 lean covers that recording at the same tempo. break starts from the words.
 The model writes an ending, so the take is cut to a
@@ -97,10 +97,7 @@ def underscore_caption(theme: str, cue: str, *, bpm: int = LOOP_BPM, continues: 
     """One instrumental line. The tempo belongs to this game."""
     detail = ", ".join(part.strip() for part in (theme, cue) if part and part.strip())
     if continues:
-        base = (
-            f"instrumental, no vocals, the same pulse continuing, "
-            f"{bpm} BPM, a small step in that pulse"
-        )
+        base = f"instrumental, no vocals, the same pulse continuing, {bpm} BPM, a small step in that pulse"
     else:
         base = f"instrumental, no vocals, {bpm} BPM, a phrase that can loop"
     if not detail:
@@ -173,12 +170,12 @@ def seam_loop(samples: array.array, channels: int, rate: int, bpm: int = LOOP_BP
     offset = start + max(0, ((span - take) // 2 // bar) * bar)
     if offset + take > end:
         offset = max(0, end - take)
-    segment = samples[offset * channels:(offset + take) * channels]
+    segment = samples[offset * channels : (offset + take) * channels]
     fade = min(fade, take // 4)
     if fade < 1:
         return segment
     out_frames = take - fade
-    out = array.array("h", segment[:out_frames * channels])
+    out = array.array("h", segment[: out_frames * channels])
     last = fade - 1
     for index in range(fade):
         theta = 0.0 if last == 0 else (index / last) * (math.pi / 2)
@@ -205,7 +202,7 @@ def take_is_audible(path: Path) -> bool:
     """True when the file is a loop, not a silent take with a click in it."""
     try:
         samples, channels, rate = read_wav(path)
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, EOFError, wave.Error, RuntimeError, ValueError):
         return False
     frames = len(samples) // channels
     if rate < 1 or frames < rate:
@@ -432,41 +429,78 @@ def _previous_file(session: dict, scene_index: int) -> Path | None:
     return None
 
 
-def _remember_theme(session: dict, scene: dict, kind: str) -> None:
-    if kind != "fresh":
-        return
-    theme = str(scene.get("music_theme") or "").strip()
-    if not theme:
-        return
-    bible = session.get("bible")
-    if isinstance(bible, dict):
-        bible["music_theme"] = theme
-
-
 def cue_loads_model(session: dict, scene_index: int) -> bool:
-    """True when this scene asks the music model to write, rather than copy a loop."""
+    """True when this scene asks the music model to write, rather than keep a loop."""
     vary_held_music(session, scene_index)
     previous = _previous_file(session, scene_index)
     scene = session["scenes"][scene_index]
     return plan_take(str(scene.get("music") or "hold"), previous is not None) != "copy"
 
 
+def keep_held_loop(session: dict, scene_index: int) -> bool:
+    """Move the loop already playing into this scene folder.
+
+    Older scene folders are deleted after the scene finishes, so the save
+    needs the file here. A hold does not compose, and the player keeps the
+    decoded loop, so the move is the only work.
+    """
+    vary_held_music(session, scene_index)
+    if scene_index <= 0:
+        return False
+    scene = session["scenes"][scene_index]
+    if str(scene.get("music") or "hold") != "hold":
+        return False
+    from neuralcomic import session_store
+
+    dest = session_store.scene_dir(session["id"], scene_index) / "music.wav"
+    if audio_ready(dest) and take_is_audible(dest):
+        return True
+    previous = _previous_file(session, scene_index)
+    if previous is None:
+        return False
+    try:
+        previous.replace(dest)
+    except OSError:
+        try:
+            shutil.copyfile(previous, dest)
+        except OSError:
+            dest.unlink(missing_ok=True)
+            return False
+    return audio_ready(dest) and take_is_audible(dest)
+
+
 def prepare_cue(session: dict, scene_index: int, output: Path) -> None:
     """Write the loop this scene should hand to the player."""
+    if keep_held_loop(session, scene_index):
+        return
     vary_held_music(session, scene_index)
     scene = session["scenes"][scene_index]
     previous = _previous_file(session, scene_index)
     kind = plan_take(str(scene.get("music") or "hold"), previous is not None)
     output.parent.mkdir(parents=True, exist_ok=True)
-    if kind == "copy" and previous is not None:
-        if previous.resolve() != output.resolve():
-            shutil.copyfile(previous, output)
-        return
+    # The player can look for the loop before the music worker finishes.
+    # Keep both a partial copy and a not-yet-checked take off the final path.
+    partial = output.with_name(output.name + ".part.wav")
+    try:
+        if kind == "copy" and previous is not None:
+            if previous.resolve() == output.resolve():
+                return
+            shutil.copyfile(previous, partial)
+        else:
+            reference = previous if kind == "cover" else None
+            _write_loop(session, scene, partial, reference)
+        partial.replace(output)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _write_loop(session: dict, scene: dict, output: Path, reference: Path | None) -> None:
     bible = session.get("bible") if isinstance(session.get("bible"), dict) else {}
     locked = str(bible.get("music_style") or "").strip()
-    theme = locked or str(scene.get("music_theme") or bible.get("music_theme") or "")
-    if not locked:
-        _remember_theme(session, scene, kind)
+    new_theme = str(scene.get("music_theme") or "").strip()
+    theme = locked or new_theme or str(bible.get("music_theme") or "")
+    if not locked and reference is None and new_theme:
+        bible["music_theme"] = new_theme
     bpm = game_bpm(session)
     caption = underscore_caption(
         theme,
@@ -476,14 +510,12 @@ def prepare_cue(session: dict, scene_index: int, output: Path) -> None:
     )
     raw = output.with_name(output.name + ".take.wav")
     raw.unlink(missing_ok=True)
-    reference = previous if kind == "cover" else None
     try:
         generate_take(caption, raw, bpm, reference=reference)
         if not audio_ready(raw):
             raise RuntimeError("ACE-Step wrote no audio")
         loop_wav(raw, output, bpm)
         if not take_is_audible(output):
-            output.unlink(missing_ok=True)
             raise RuntimeError("The music came out silent.")
     finally:
         raw.unlink(missing_ok=True)
@@ -539,7 +571,18 @@ def _generate_gguf(
             if proc.cancelled():
                 raise RuntimeError("cancelled")
             raise RuntimeError(tail.strip() or "ACE-Step wrote no plan")
-        rendered = _run([str(runner / "ace-synth.exe"), "--models", str(folder), "--request", str(planned_request), "--device", device, "--no-fa"])
+        rendered = _run(
+            [
+                str(runner / "ace-synth.exe"),
+                "--models",
+                str(folder),
+                "--request",
+                str(planned_request),
+                "--device",
+                device,
+                "--no-fa",
+            ]
+        )
         written = Path(temp) / "take00.wav"
         if proc.cancelled() or rendered.returncode != 0 or not audio_ready(written):
             tail = (rendered.stderr or rendered.stdout or "")[-1500:]
